@@ -1,4 +1,4 @@
-# PRAKIRA – Prediksi Curah Hujan Berbasis SARIMA
+# PRAKIRA – Prediksi Curah Hujan SARIMA · SARIMAX · LSTM
 
 Dashboard Streamlit untuk analisis dan prediksi curah hujan bulanan Danau Batur
 (data ERA5 harian 2016–2025, diagregasi menjadi 120 data bulanan).
@@ -6,7 +6,19 @@ Dashboard Streamlit untuk analisis dan prediksi curah hujan bulanan Danau Batur
 ## Fitur
 Dashboard · Upload Data (CSV/XLSX) · Praproses · Analisis Time Series · Uji ADF ·
 Identifikasi Model (ACF/PACF + Auto ARIMA) · Pelatihan · Evaluasi (MAE, RMSE, MAPE, sMAPE, R²) ·
-Forecast + interval 95% · Visualisasi · Ekspor CSV/Excel · Riwayat Prediksi · Pengaturan
+**Perbandingan Model** · Forecast + interval 95% · Visualisasi · Ekspor CSV/Excel · Riwayat Prediksi · Pengaturan
+
+### Tiga model
+| Model | Keterangan |
+|---|---|
+| **SARIMA** | Orde dipilih otomatis (Auto ARIMA, AIC terkecil) atau diatur manual. |
+| **SARIMAX** | SARIMA + variabel eksogen cuaca (bawaan: CC & RH, korelasi tertinggi dengan RR). Prakiraan ke depan memakai klimatologi eksogen (rata-rata bulan yang sama). Periode uji bisa memakai eksogen *klimatologi* (realistis) atau *aktual* (batas atas akurasi). |
+| **LSTM** | PyTorch, input 12 bulan (log1p RR + sin/cos bulan), ensemble 5 seed, prediksi rekursif. Interval 95% dari Monte Carlo Dropout + noise residual. |
+
+- Pilih **Model aktif** di sidebar (atau link `?model=LSTM`). Dashboard, Evaluasi, Prediksi, dan Ekspor mengikuti model aktif.
+- Halaman **Perbandingan Model**: tabel metrik (nilai terbaik disorot), grafik aktual vs prediksi ketiga model,
+  error per bulan, dan prakiraan ke depan per model. Hasil perbandingan bisa ikut diekspor ke Excel.
+- Hyperparameter SARIMAX & LSTM diatur di **Pelatihan Model**.
 
 - **Dashboard interaktif**: filter rentang tahun, lapisan grafik (rata-rata 12 bulan, fitted,
   prakiraan), horizon prakiraan, dan klik batang tahunan untuk melihat rincian bulanan.
@@ -28,6 +40,9 @@ streamlit run app.py
 ```
 Buka http://localhost:8501
 
+> `requirements.txt` memasang PyTorch versi **CPU** (lebih kecil, tanpa CUDA). Training LSTM pertama kali
+> butuh ±20 detik, setelah itu hasilnya di-cache.
+
 > Setelah mengubah file di `utils/` atau `.streamlit/`, hentikan server (Ctrl+C) lalu jalankan
 > ulang agar perubahan terbaca.
 
@@ -36,7 +51,8 @@ Buka http://localhost:8501
 app.py              # aplikasi utama (semua halaman)
 config.py           # nama instansi, pembuat, logo, warna, dataset, klasifikasi BMKG
 utils/data.py       # baca & praproses data
-utils/model.py      # ADF, Auto ARIMA, SARIMA, evaluasi, forecast
+utils/model.py      # ADF, Auto ARIMA, SARIMA/SARIMAX, evaluasi, forecast
+utils/lstm.py       # LSTM (PyTorch): training ensemble, evaluasi, forecast + interval
 utils/ui.py         # CSS, ikon, tema terang/gelap & komponen tampilan
 assets/             # logo_org.svg (instansi), logo_app.svg (aplikasi)
 data/               # dataset bawaan

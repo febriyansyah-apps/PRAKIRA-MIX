@@ -5,7 +5,7 @@ Ubah nilai di file ini untuk mengganti nama instansi, logo, warna, dan dataset.
 
 # ---------- Identitas ----------
 APP_NAME = "PRAKIRA"
-APP_TAGLINE = "Prediksi Curah Hujan Berbasis SARIMA"
+APP_TAGLINE = "Prediksi Curah Hujan SARIMA · SARIMAX · LSTM"
 
 # Instansi / perusahaan (tampil di atas sidebar). Ganti sesuai kebutuhan.
 ORG_NAME = "NAMA INSTANSI"
@@ -35,6 +35,21 @@ TARGET_COLUMN = "RR"       # kolom curah hujan (mm)
 SEASONAL_PERIOD = 12       # data bulanan -> musiman 12 bulan
 TEST_START = "2024-01-01"  # data uji mulai bulan ini
 MAX_UPLOAD_MB = 50
+
+# Model yang tersedia & warna garis prediksinya di halaman Perbandingan Model
+MODELS = ["SARIMA", "SARIMAX", "LSTM"]
+MODEL_COLORS = {"SARIMA": "#F97316", "SARIMAX": "#10B981", "LSTM": "#A855F7"}
+DEFAULT_MODEL = "SARIMA"
+
+# SARIMAX: variabel eksogen bawaan (korelasi tertinggi dengan RR: CC 0,91 · RH 0,83).
+# Prakiraan ke depan memakai klimatologi eksogen (rata-rata bulan yang sama).
+EXOG_DEFAULT = ["CC", "RH"]
+# Eksogen periode uji: "klimatologi" (realistis, setara kondisi forecast) atau "aktual" (observasi).
+EXOG_TEST_MODE = "klimatologi"
+
+# LSTM (PyTorch) - hyperparameter bawaan
+LSTM_DEFAULT = dict(window=12, hidden=32, layers=1, dropout=0.2, epochs=300, lr=0.01,
+                    n_models=5, seed=42)
 
 # ---------- Klasifikasi BMKG (curah hujan bulanan) ----------
 # Kategori (mm/bulan): Rendah < 100, Menengah 100-300, Tinggi 300-500, Sangat Tinggi > 500

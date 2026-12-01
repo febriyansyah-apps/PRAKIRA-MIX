@@ -1,5 +1,5 @@
 """
-PRAKIRA - Dashboard Prediksi Curah Hujan Berbasis SARIMA
+PRAKIRA - Dashboard Prediksi Curah Hujan (SARIMA · SARIMAX · LSTM)
 Jalankan:  streamlit run app.py
 """
 from datetime import datetime
@@ -15,6 +15,7 @@ from plotly.subplots import make_subplots
 from statsmodels.tsa.seasonal import seasonal_decompose
 
 import config as C
+from utils import lstm as L
 from utils import model as M
 from utils.data import preprocess, read_file
 from utils.ui import (PLOT_CONFIG, apply_theme_js, footer, img_b64, inject_css, is_dark, kpi_card,
@@ -38,6 +39,7 @@ MENU_GROUPS = [
                   ("Identifikasi Model", ":material/manage_search:")]),
     ("Pemodelan", [("Pelatihan Model", ":material/model_training:"),
                    ("Evaluasi Model", ":material/fact_check:"),
+                   ("Perbandingan Model", ":material/compare:"),
                    ("Prediksi (Forecast)", ":material/online_prediction:")]),
     ("Hasil", [("Visualisasi", ":material/insights:"),
                ("Simpan & Ekspor", ":material/file_download:"),
@@ -71,6 +73,12 @@ def init_state():
     ss.setdefault("history", [])
     ss.setdefault("test_start", C.TEST_START)
     ss.setdefault("forecast", None)
+    if "active_model" not in ss:  # link langsung: ?model=LSTM
+        qm = st.query_params.get("model")
+        ss.active_model = qm if qm in C.MODELS else C.DEFAULT_MODEL
+    ss.setdefault("exog", list(C.EXOG_DEFAULT))
+    ss.setdefault("exog_test", C.EXOG_TEST_MODE)
+    ss.setdefault("lstm", dict(C.LSTM_DEFAULT))
     if "raw" not in ss:
         p = Path(C.DEFAULT_DATA_PATH)
         ss.raw = pd.read_csv(p)
@@ -92,14 +100,41 @@ def cached_train(series: pd.Series, order, sorder, test_start):
     return M.train_and_evaluate(series, order, sorder, test_start)
 
 
+@st.cache_resource(show_spinner="Melatih model SARIMAX...")
+def cached_train_x(series: pd.Series, exog: pd.DataFrame, order, sorder, test_start, mode):
+    return M.train_and_evaluate(series, order, sorder, test_start, exog=exog, exog_test=mode)
+
+
 @st.cache_data(show_spinner="Menghitung prakiraan...")
-def cached_forecast(series: pd.Series, order, sorder, steps: int):
-    return M.forecast_future(series, order, sorder, steps)
+def cached_forecast(series: pd.Series, order, sorder, steps: int, exog: pd.DataFrame | None = None):
+    return M.forecast_future(series, order, sorder, steps, exog=exog)
+
+
+@st.cache_resource(show_spinner="Melatih model LSTM (ensemble, ±20 detik)...")
+def cached_train_lstm(series: pd.Series, test_start, params: tuple):
+    return L.train_and_evaluate(series, test_start, L.LSTMParams(**dict(params)))
+
+
+@st.cache_resource(show_spinner="Melatih LSTM pada seluruh data...")
+def cached_lstm_full(series: pd.Series, params: tuple):
+    return L.fit(series, L.LSTMParams(**dict(params)))
+
+
+@st.cache_data(show_spinner="Menghitung prakiraan LSTM (Monte Carlo)...")
+def cached_forecast_lstm(series: pd.Series, params: tuple, steps: int):
+    return L.forecast_future(series, steps, ensemble=cached_lstm_full(series, params))
 
 
 def goto(page):
     st.session_state.page = page
     st.query_params["page"] = page
+
+
+def _model_changed():
+    ss_ = st.session_state
+    ss_.active_model = ss_.sb_model
+    st.query_params["model"] = ss_.sb_model
+    ss_.forecast = None  # forecast lama milik model sebelumnya
 
 
 def _theme_changed(key: str):
@@ -118,8 +153,42 @@ if "order" not in ss:
     best = cached_grid(train_s, 0).iloc[0]
     ss.order = tuple(int(x) for x in best["order"])
     ss.sorder = tuple(int(x) for x in best["sorder"])
-res = cached_train(series, ss.order, ss.sorder, ss.test_start)
-mname = M.model_name(ss.order, ss.sorder)
+exog_cols = [c for c in ss.exog if c in monthly.columns and c != C.TARGET_COLUMN]
+exog_df = monthly[exog_cols] if exog_cols else None
+AVAILABLE = [m for m in C.MODELS if m != "SARIMAX" or exog_cols]
+if ss.active_model not in AVAILABLE:
+    ss.active_model = "SARIMA"
+lstm_key = tuple(sorted(ss.lstm.items()))
+
+
+def get_result(kind: str) -> dict:
+    if kind == "SARIMAX":
+        return cached_train_x(series, exog_df, ss.order, ss.sorder, ss.test_start, ss.exog_test)
+    if kind == "LSTM":
+        return cached_train_lstm(series, ss.test_start, lstm_key)
+    return cached_train(series, ss.order, ss.sorder, ss.test_start)
+
+
+def name_of(kind: str) -> str:
+    if kind == "SARIMAX":
+        return M.model_name(ss.order, ss.sorder, exog_cols)
+    if kind == "LSTM":
+        return L.LSTMParams(**ss.lstm).label()
+    return M.model_name(ss.order, ss.sorder)
+
+
+def forecast_of(kind: str, steps: int) -> pd.DataFrame:
+    if kind == "LSTM":
+        return cached_forecast_lstm(series, lstm_key, steps)
+    return cached_forecast(series, ss.order, ss.sorder, steps, exog_df if kind == "SARIMAX" else None)
+
+
+def is_sarima(r: dict) -> bool:
+    return r.get("kind") in ("SARIMA", "SARIMAX")
+
+
+res = get_result(ss.active_model)
+mname = name_of(ss.active_model)
 p0, p1 = prep_log["periode"]
 clim = series.groupby(series.index.month).mean()  # normal klimatologi per bulan
 
@@ -159,6 +228,11 @@ with st.sidebar:
         for name, icon in items:
             st.button(name, icon=icon, key=f"nav_{name}", on_click=goto, args=(name,),
                       type="primary" if ss.page == name else "secondary", width="stretch")
+    with st.container(key="model_row"):
+        ss.sb_model = ss.active_model
+        st.radio(":material/model_training: Model aktif", AVAILABLE, key="sb_model", horizontal=True,
+                 on_change=_model_changed,
+                 help="Model yang dipakai di Dashboard, Evaluasi, Prediksi, dan Ekspor.")
     st.markdown(f"""
 <div class="dsinfo"><b>Informasi Dataset</b><br>
 <span>Dataset</span>{ss.source}<br>
@@ -247,6 +321,16 @@ def forecast_figure(fc, hist_months=36, height=400, title="Prakiraan Curah Hujan
     return style_fig(fig, title, height)
 
 
+def compare_table(allres: dict) -> pd.DataFrame:
+    rows = []
+    for k, r in allres.items():
+        m_ = r["metrics"]
+        rows.append({"Model": k, "Spesifikasi": name_of(k), "MAE": m_["MAE"], "RMSE": m_["RMSE"],
+                     "MAPE": m_["MAPE"], "sMAPE": m_["sMAPE"], "R²": m_["R2"],
+                     "AIC": r.get("aic", np.nan)})
+    return pd.DataFrame(rows).set_index("Model")
+
+
 adf = M.adf_test(series)
 adf_s = M.adf_test(series.diff(C.SEASONAL_PERIOD))
 met = res["metrics"]
@@ -270,7 +354,7 @@ if page == "Dashboard":
                                      format_func=lambda v: f"{v} bln", key="dash_h")
     sub = series[(series.index.year >= yr0) & (series.index.year <= yr1)]
     annual = sub.groupby(sub.index.year).sum()
-    fc = enrich_forecast(cached_forecast(series, ss.order, ss.sorder, horizon))
+    fc = enrich_forecast(forecast_of(ss.active_model, horizon))
 
     # ---- KPI
     c = st.columns(4)
@@ -307,7 +391,8 @@ if page == "Dashboard":
                 fig.add_scatter(x=ma.index, y=ma, name="Rata-rata 12 bln",
                                 line=dict(color=T["ink"], width=2), hovertemplate="%{y:.1f} mm")
             if "Fitted model" in (overlays or []):
-                fv = res["fitted"].iloc[C.SEASONAL_PERIOD:].reindex(sub.index).dropna()
+                fv = res["fitted"].iloc[C.SEASONAL_PERIOD if is_sarima(res) else 0:]
+                fv = fv.reindex(sub.index).dropna()
                 fig.add_scatter(x=fv.index, y=fv, name="Fitted", line=dict(color="#10B981", width=1.4),
                                 hovertemplate="%{y:.1f} mm")
             if "Prakiraan" in (overlays or []) and yr1 == years[-1]:
@@ -434,13 +519,21 @@ if page == "Dashboard":
             badge=("Stasioner setelah differencing musiman (D = 1)" if ok else "Data belum stasioner"),
             warn=not ok, icon="activity")
     with c[2]:
-        rows_panel("Informasi Model", [
-            ("Model", mname), ("AIC", fmt(res["aic"])), ("BIC", fmt(res["bic"])),
-            ("Ljung-Box p (lag 12)", fmt(res["ljungbox_p"], 4)),
-            ("Data Training", f"{ym(res['train'].index[0])} – {ym(res['train'].index[-1])}"),
-            ("Data Testing", f"{ym(res['test'].index[0])} – {ym(res['test'].index[-1])}")],
-            badge=("Residual acak (white noise)" if res["ljungbox_p"] > .05
-                   else "Residual masih berpola"), warn=res["ljungbox_p"] <= .05, icon="cpu")
+        span = [("Data Training", f"{ym(res['train'].index[0])} – {ym(res['train'].index[-1])}"),
+                ("Data Testing", f"{ym(res['test'].index[0])} – {ym(res['test'].index[-1])}")]
+        if is_sarima(res):
+            rows_panel("Informasi Model", [
+                ("Model", mname), ("AIC", fmt(res["aic"])), ("BIC", fmt(res["bic"])),
+                ("Ljung-Box p (lag 12)", fmt(res["ljungbox_p"], 4)), *span],
+                badge=("Residual acak (white noise)" if res["ljungbox_p"] > .05
+                       else "Residual masih berpola"), warn=res["ljungbox_p"] <= .05, icon="cpu")
+        else:
+            lp = res["params"]
+            rows_panel("Informasi Model", [
+                ("Model", mname), ("Arsitektur", f"LSTM {lp['layers']}×{lp['hidden']} → Dense(1)"),
+                ("Parameter / Ensemble", f"{res['n_params']:,} · {lp['n_models']} model"),
+                ("Epoch · LR", f"{lp['epochs']} · {lp['lr']}"), *span],
+                badge=f"MSE training (skala log-standar): {fmt(res['train_loss'], 4)}", icon="cpu")
 
     st.write("")
     st.markdown('<div class="panel-title">Aksi Cepat</div>', unsafe_allow_html=True)
@@ -576,27 +669,85 @@ elif page == "Identifikasi Model":
         st.rerun()
 
 elif page == "Pelatihan Model":
-    page_header("Pelatihan Model", "Atur parameter SARIMA(p,d,q)(P,D,Q)s lalu latih model.")
-    with st.form("train"):
+    page_header("Pelatihan Model", "Atur parameter SARIMA, SARIMAX, dan LSTM lalu latih model.",
+                chip=f"Model aktif · {mname}")
+    years = sorted(set(series.index.year))
+    tab_s, tab_x, tab_l = st.tabs([":material/show_chart: SARIMA", ":material/hub: SARIMAX (eksogen)",
+                                   ":material/neurology: LSTM"])
+    with tab_s, st.form("train"):
+        st.caption("Orde (p,d,q)(P,D,Q)s dipakai bersama oleh SARIMA dan SARIMAX.")
         c = st.columns(6)
         p_ = c[0].number_input("p", 0, 5, ss.order[0]); d_ = c[1].number_input("d", 0, 2, ss.order[1])
         q_ = c[2].number_input("q", 0, 5, ss.order[2]); P_ = c[3].number_input("P", 0, 3, ss.sorder[0])
         D_ = c[4].number_input("D", 0, 2, ss.sorder[1]); Q_ = c[5].number_input("Q", 0, 3, ss.sorder[2])
-        years = sorted(set(series.index.year))
-        ts = st.selectbox("Data testing mulai tahun", years[2:], index=years[2:].index(int(ss.test_start[:4]))
+        ts = st.selectbox("Data testing mulai tahun (berlaku untuk semua model)", years[2:],
+                          index=years[2:].index(int(ss.test_start[:4]))
                           if int(ss.test_start[:4]) in years[2:] else len(years[2:]) - 2)
         if st.form_submit_button("Train Model", type="primary", icon=":material/play_arrow:"):
             ss.order, ss.sorder = (p_, d_, q_), (P_, D_, Q_, C.SEASONAL_PERIOD)
             ss.test_start = f"{ts}-01-01"
+            ss.forecast = None
             st.rerun()
-    st.success(f"Model aktif: **{mname}** — training {len(res['train'])} bulan, testing {len(res['test'])} bulan.",
-               icon=":material/check_circle:")
-    c = st.columns(4)
-    c[0].metric("AIC", fmt(res["aic"]), border=True); c[1].metric("BIC", fmt(res["bic"]), border=True)
-    c[2].metric("Log Likelihood", fmt(res["llf"]), border=True)
-    c[3].metric("Ljung-Box p (lag 12)", fmt(res["ljungbox_p"], 4), border=True)
-    with st.expander("Ringkasan statistik model (statsmodels)"):
-        st.text(res["result"].summary().as_text())
+    with tab_x:
+        cands = [c for c in monthly.columns if c != C.TARGET_COLUMN]
+        if not cands:
+            st.warning("Dataset tidak memiliki variabel selain curah hujan, SARIMAX tidak tersedia.",
+                       icon=":material/warning:")
+        else:
+            corr = monthly.corr()[C.TARGET_COLUMN].drop(C.TARGET_COLUMN)
+            with st.form("train_x"):
+                ex = st.multiselect("Variabel eksogen", cands, default=[c for c in ss.exog if c in cands],
+                                    format_func=lambda v: f"{v} (r = {corr[v]:+.2f})")
+                mode = st.radio("Nilai eksogen pada periode uji", ["klimatologi", "aktual"],
+                                index=["klimatologi", "aktual"].index(ss.exog_test), horizontal=True,
+                                format_func=lambda v: {"klimatologi": "Klimatologi (realistis)",
+                                                       "aktual": "Aktual / observasi (eksogen diketahui)"}[v])
+                st.caption("Untuk prakiraan ke depan, eksogen selalu diisi klimatologi (rata-rata bulan yang "
+                           "sama) karena nilai sebenarnya belum diketahui. Mode *aktual* menunjukkan batas atas "
+                           "akurasi bila eksogen dapat diprakirakan sempurna. Hindari memilih variabel yang "
+                           "saling berkorelasi sangat tinggi (multikolinearitas).")
+                if st.form_submit_button("Train SARIMAX", type="primary", icon=":material/play_arrow:"):
+                    if not ex:
+                        st.error("Pilih minimal satu variabel eksogen.")
+                    else:
+                        ss.exog, ss.exog_test, ss.forecast = ex, mode, None
+                        st.rerun()
+    with tab_l, st.form("train_l"):
+        lp = ss.lstm
+        c = st.columns(4)
+        w_ = c[0].number_input("Window (bulan)", 3, 36, lp["window"],
+                               help="Jumlah bulan sebelumnya yang dibaca LSTM untuk memprediksi 1 bulan.")
+        h_ = c[1].select_slider("Unit LSTM", [8, 16, 32, 64, 128], lp["hidden"])
+        l_ = c[2].number_input("Lapisan LSTM", 1, 3, lp["layers"])
+        dr_ = c[3].slider("Dropout", 0.0, 0.5, float(lp["dropout"]), 0.05)
+        c = st.columns(4)
+        ep_ = c[0].number_input("Epoch", 50, 2000, lp["epochs"], step=50)
+        lr_ = c[1].select_slider("Learning rate", [0.001, 0.003, 0.005, 0.01, 0.02, 0.05], lp["lr"])
+        n_ = c[2].number_input("Ensemble (jumlah model)", 1, 10, lp["n_models"])
+        sd_ = c[3].number_input("Seed", 0, 9999, lp["seed"])
+        st.caption("Input: curah hujan (log1p, distandardisasi) + sin/cos bulan. Prediksi periode uji dibuat "
+                   "rekursif tanpa melihat data uji. Interval 95% dari Monte Carlo Dropout + noise residual.")
+        if st.form_submit_button("Train LSTM", type="primary", icon=":material/play_arrow:"):
+            ss.lstm = dict(window=int(w_), hidden=int(h_), layers=int(l_), dropout=float(dr_),
+                           epochs=int(ep_), lr=float(lr_), n_models=int(n_), seed=int(sd_))
+            ss.forecast = None
+            st.rerun()
+
+    st.success(f"Model aktif: **{mname}** — training {len(res['train'])} bulan, testing {len(res['test'])} bulan. "
+               "Ganti model aktif di sidebar.", icon=":material/check_circle:")
+    if is_sarima(res):
+        c = st.columns(4)
+        c[0].metric("AIC", fmt(res["aic"]), border=True); c[1].metric("BIC", fmt(res["bic"]), border=True)
+        c[2].metric("Log Likelihood", fmt(res["llf"]), border=True)
+        c[3].metric("Ljung-Box p (lag 12)", fmt(res["ljungbox_p"], 4), border=True)
+        with st.expander("Ringkasan statistik model (statsmodels)"):
+            st.text(res["result"].summary().as_text())
+    else:
+        c = st.columns(4)
+        c[0].metric("Parameter per jaringan", f"{res['n_params']:,}", border=True)
+        c[1].metric("Ensemble", f"{res['params']['n_models']} model", border=True)
+        c[2].metric("MSE training", fmt(res["train_loss"], 4), border=True)
+        c[3].metric("RMSE uji", f"{fmt(met['RMSE'])} mm", border=True)
 
 elif page == "Evaluasi Model":
     page_header("Evaluasi Model", f"Kinerja {mname} pada data testing.", chip=mname)
@@ -608,7 +759,7 @@ elif page == "Evaluasi Model":
     st.caption("Catatan: MAPE bisa sangat besar pada bulan kering (curah hujan mendekati 0 mm), "
                "karena itu sMAPE ikut ditampilkan sebagai pembanding.")
     show(line_test(360))
-    resid = res["result"].resid[C.SEASONAL_PERIOD:]
+    resid = res["resid"]
     c = st.columns(3)
     fig = go.Figure(go.Scatter(x=resid.index, y=resid, line=dict(color=C.ACTUAL_COLOR), hovertemplate="%{y:.1f}"))
     show(style_fig(fig, "Residual Model (Training)"), c[0])
@@ -626,6 +777,94 @@ elif page == "Evaluasi Model":
     tbl.index.name = "Bulan"
     st.dataframe(tbl.round(2), width="stretch")
 
+elif page == "Perbandingan Model":
+    page_header("Perbandingan Model", "SARIMA vs SARIMAX vs LSTM pada periode uji yang sama "
+                f"({ym(test_s.index[0])} – {ym(test_s.index[-1])}, {len(test_s)} bulan).",
+                chip=f"Model aktif · {mname}")
+    if "SARIMAX" not in AVAILABLE:
+        st.info("SARIMAX tidak tersedia karena dataset tidak memiliki variabel eksogen.", icon=":material/info:")
+    allres = {k: get_result(k) for k in AVAILABLE}
+    cmp = compare_table(allres)
+    best = cmp["RMSE"].idxmin()
+
+    c = st.columns(len(AVAILABLE) + 1)
+    for col, k in zip(c, AVAILABLE):
+        m_ = allres[k]["metrics"]
+        with col:
+            kpi_card("cpu", C.MODEL_COLORS[k], k, f"RMSE {fmt(m_['RMSE'], 1)}",
+                     f"MAE {fmt(m_['MAE'], 1)} · sMAPE {fmt(m_['sMAPE'], 1)} % · R² {fmt(m_['R2'], 3)}",
+                     tag=("Terbaik", "#15803D") if k == best else None,
+                     spark=(allres[k]["test"] - allres[k]["pred"]).abs().values)
+    with c[-1]:
+        kpi_card("target", "#15803D", "Model terbaik (RMSE)", best, name_of(best))
+        if best != ss.active_model:
+            st.button(f"Jadikan {best} model aktif", icon=":material/check_circle:", width="stretch",
+                      on_click=lambda b=best: (ss.__setitem__("sb_model", b), _model_changed()))
+
+    st.write("")
+    err_cols = ["MAE", "RMSE", "MAPE", "sMAPE"]
+    st.dataframe(
+        cmp.style.format({**{k: "{:.2f}" for k in err_cols}, "R²": "{:.4f}",
+                          "AIC": lambda v: "–" if pd.isna(v) else f"{v:.2f}"})
+        .highlight_min(subset=err_cols, props="font-weight:700;color:#16A34A")
+        .highlight_max(subset=["R²"], props="font-weight:700;color:#16A34A"),
+        width="stretch")
+    st.caption("Hijau tebal = nilai terbaik per metrik. AIC hanya sebanding antar model statistik "
+               "(SARIMA/SARIMAX) dengan data yang sama; LSTM tidak memiliki AIC. "
+               f"SARIMAX periode uji memakai eksogen **{ss.exog_test}** "
+               "(ubah di Pelatihan Model › SARIMAX).")
+
+    left, right = st.columns([2, 1])
+    with left, st.container(border=True):
+        fig = go.Figure()
+        fig.add_scatter(x=test_s.index, y=test_s, name="Aktual", mode="lines+markers",
+                        line=dict(color=C.ACTUAL_COLOR, width=2.6), marker=dict(size=6),
+                        hovertemplate="%{y:.1f} mm")
+        for k, r in allres.items():
+            fig.add_scatter(x=r["pred"].index, y=r["pred"], name=k, mode="lines+markers",
+                            line=dict(color=C.MODEL_COLORS[k], width=2, dash="dash"), marker=dict(size=5),
+                            hovertemplate="%{y:.1f} mm")
+        fig.update_yaxes(title="Curah Hujan (mm)")
+        show(style_fig(fig, "Aktual vs Prediksi Data Uji", 380))
+    with right, st.container(border=True):
+        long = cmp[["MAE", "RMSE"]].reset_index().melt(id_vars="Model", var_name="Metrik", value_name="mm")
+        fig = px.bar(long, x="Metrik", y="mm", color="Model", barmode="group", text_auto=".0f",
+                     color_discrete_map=C.MODEL_COLORS)
+        show(style_fig(fig, "MAE & RMSE (lebih kecil lebih baik)", 380, unified=False))
+
+    c = st.columns(2)
+    with c[0], st.container(border=True):
+        fig = go.Figure()
+        for k, r in allres.items():
+            e = (r["test"] - r["pred"]).abs()
+            fig.add_bar(x=e.index, y=e, name=k, marker_color=C.MODEL_COLORS[k], hovertemplate="%{y:.1f} mm")
+        fig.update_layout(barmode="group")
+        fig.update_yaxes(title="|Error| (mm)")
+        show(style_fig(fig, "Error Absolut per Bulan", 340))
+    with c[1], st.container(border=True):
+        h = st.select_slider("Horizon prakiraan", [6, 12, 18, 24], 12, format_func=lambda v: f"{v} bln",
+                             key="cmp_h")
+        fig = go.Figure()
+        hist = series[-24:]
+        fig.add_scatter(x=hist.index, y=hist, name="Aktual", line=dict(color=C.ACTUAL_COLOR, width=2),
+                        hovertemplate="%{y:.1f} mm")
+        fcs = {k: forecast_of(k, h) for k in AVAILABLE}
+        for k, f_ in fcs.items():
+            fig.add_scatter(x=f_.index, y=f_["Prediksi (mm)"], name=k, mode="lines+markers",
+                            line=dict(color=C.MODEL_COLORS[k], width=2), marker=dict(size=4),
+                            hovertemplate="%{y:.1f} mm")
+        fig.add_vline(x=series.index[-1], line_dash="dot", line_color=T["faint"])
+        fig.update_yaxes(title="mm / bulan")
+        show(style_fig(fig, "Prakiraan ke Depan per Model", 300))
+    tbl = pd.DataFrame({k: f_["Prediksi (mm)"] for k, f_ in fcs.items()})
+    tbl.index = [ym(i) for i in tbl.index]
+    tbl.index.name = "Bulan"
+    with st.expander("Tabel prakiraan per model (mm)"):
+        st.dataframe(tbl.round(1), width="stretch")
+    st.caption("Catatan: periode uji hanya 24 bulan dan data training ±96 bulan, sehingga selisih kecil antar "
+               "model belum tentu bermakna. LSTM umumnya butuh data lebih panjang; hasilnya juga dipengaruhi "
+               "seed dan hyperparameter (atur di Pelatihan Model › LSTM).")
+
 elif page == "Prediksi (Forecast)":
     page_header("Prediksi (Forecast)", f"Prakiraan curah hujan dengan {mname} (dilatih ulang pada seluruh data).",
                 chip=mname)
@@ -633,7 +872,7 @@ elif page == "Prediksi (Forecast)":
     h = c[0].slider("Jumlah bulan ke depan", 1, 36, 12)
     c[1].write("")
     if c[1].button("Jalankan Forecast", type="primary", width="stretch", icon=":material/play_arrow:"):
-        ss.forecast = cached_forecast(series, ss.order, ss.sorder, h)
+        ss.forecast = forecast_of(ss.active_model, h)
         ss.history.append({"Waktu": datetime.now().strftime("%Y-%m-%d %H:%M"), "Dataset": ss.source,
                            "Model": mname, "Horizon (bulan)": h,
                            "Periode": f"{ym(ss.forecast.index[0])} – {ym(ss.forecast.index[-1])}",
@@ -710,7 +949,9 @@ elif page == "Simpan & Ekspor":
     page_header("Simpan & Ekspor", "Unduh data dan hasil pemodelan.")
     evalt = pd.DataFrame({"Aktual (mm)": res["test"], "Prediksi (mm)": res["pred"]})
     mt = pd.DataFrame([{"Model": mname, **{k: round(v, 4) for k, v in met.items()},
-                        "AIC": res["aic"], "BIC": res["bic"]}]).set_index("Model")
+                        "AIC": res.get("aic"), "BIC": res.get("bic")}]).set_index("Model")
+    inc_cmp = st.toggle("Sertakan perbandingan SARIMA · SARIMAX · LSTM di file Excel", value=False,
+                        help="Melatih semua model bila belum (LSTM ±20 detik).")
     c = st.columns(3)
     c[0].download_button("Data Bulanan (CSV)", monthly.to_csv().encode(), "data_bulanan.csv",
                          width="stretch", icon=":material/download:")
@@ -724,6 +965,13 @@ elif page == "Simpan & Ekspor":
     sheets = {"Data Bulanan": monthly, "Evaluasi": evalt, "Metrik": mt}
     if ss.forecast is not None:
         sheets["Forecast"] = enrich_forecast(ss.forecast)
+    if inc_cmp:
+        allres = {k: get_result(k) for k in AVAILABLE}
+        sheets["Perbandingan Metrik"] = compare_table(allres)
+        sheets["Perbandingan Uji"] = pd.DataFrame({"Aktual (mm)": test_s,
+                                                   **{k: r["pred"] for k, r in allres.items()}})
+        sheets["Perbandingan Forecast"] = pd.DataFrame(
+            {k: forecast_of(k, 12)["Prediksi (mm)"] for k in AVAILABLE})
     st.download_button("Unduh Semua (Excel .xlsx)", to_excel(sheets), "PRAKIRA_hasil.xlsx",
                        type="primary", width="stretch", icon=":material/table:")
     st.dataframe(mt, width="stretch")
@@ -744,7 +992,9 @@ elif page == "Pengaturan":
     rows_panel("Konfigurasi Aktif", [
         ("Nama Aplikasi", C.APP_NAME), ("Instansi", C.ORG_NAME), ("Kolom target", C.TARGET_COLUMN),
         ("Periode musiman (s)", str(C.SEASONAL_PERIOD)), ("Testing mulai", ss.test_start),
-        ("Model aktif", mname), ("Dataset", ss.source),
+        ("Model aktif", mname), ("Eksogen SARIMAX", ", ".join(exog_cols) or "–"),
+        ("Eksogen periode uji", ss.exog_test), ("LSTM", L.LSTMParams(**ss.lstm).label()),
+        ("Dataset", ss.source),
         ("Tema tampilan", "Gelap" if is_dark() else "Terang"),
         ("Pembuat", C.AUTHOR_NAME), ("Lisensi", "MIT")], icon="layers")
     st.write("")
@@ -755,10 +1005,12 @@ elif page == "Pengaturan":
     st.info("Untuk mengganti logo, nama instansi, atau warna: ubah file **config.py** dan timpa "
             "gambar di folder **assets/** (PNG atau SVG), lalu commit & push ke GitHub.",
             icon=":material/info:")
-    if st.button("Reset ke model Auto ARIMA terbaik", icon=":material/restart_alt:"):
+    if st.button("Reset semua model ke pengaturan bawaan", icon=":material/restart_alt:"):
         for k in ("order", "sorder"):
             ss.pop(k, None)
         ss.test_start = C.TEST_START
+        ss.exog, ss.exog_test, ss.lstm = list(C.EXOG_DEFAULT), C.EXOG_TEST_MODE, dict(C.LSTM_DEFAULT)
+        ss.forecast = None
         st.rerun()
 
 # ------------------------------------------------------------------ footer & tema

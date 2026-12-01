@@ -124,6 +124,9 @@ def inject_css():
 .foot a:hover {{ text-decoration:underline; }}
 section[data-testid="stSidebar"] label:has(input[role="switch"]:not(:checked)) > div:first-of-type {{
     background:#3A4A66 !important; }}
+.st-key-model_row {{ margin-top:22px; padding:8px 12px 2px; border-radius:10px;
+    background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.08); }}
+.st-key-model_row label p {{ font-size:12.5px; }}
 .st-key-theme_row {{ margin-top:14px; padding:8px 12px; border-radius:10px;
     background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.08); }}
 .stApp {{ background:var(--bg); }}

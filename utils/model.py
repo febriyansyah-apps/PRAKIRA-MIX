@@ -1,4 +1,8 @@
-"""Uji stasioneritas, pemilihan model, pelatihan, evaluasi, dan forecast SARIMA."""
+"""Uji stasioneritas, pemilihan model, pelatihan, evaluasi, dan forecast SARIMA / SARIMAX.
+
+SARIMAX = SARIMA + variabel eksogen (mis. tutupan awan, kelembapan). Nilai eksogen pada
+periode yang belum teramati diisi dengan klimatologi (rata-rata bulan yang sama).
+"""
 import itertools
 import warnings
 
@@ -36,8 +40,8 @@ def split(series: pd.Series, test_start: str):
     return series[series.index < test_start], series[series.index >= test_start]
 
 
-def fit_sarima(series: pd.Series, order, sorder):
-    model = SARIMAX(series, order=order, seasonal_order=sorder,
+def fit_sarima(series: pd.Series, order, sorder, exog: pd.DataFrame | None = None):
+    model = SARIMAX(series, exog=exog, order=order, seasonal_order=sorder,
                     enforce_stationarity=False, enforce_invertibility=False)
     return model.fit(disp=False)
 
@@ -69,33 +73,54 @@ def metrics(actual: pd.Series, pred: pd.Series) -> dict:
     }
 
 
-def train_and_evaluate(series: pd.Series, order, sorder, test_start: str) -> dict:
+def exog_climatology(exog: pd.DataFrame, index: pd.DatetimeIndex) -> pd.DataFrame:
+    """Isi eksogen untuk tanggal `index` dengan rata-rata bulan yang sama dari `exog`."""
+    clim = exog.groupby(exog.index.month).mean()
+    return pd.DataFrame(clim.loc[index.month].values, index=index, columns=exog.columns)
+
+
+def train_and_evaluate(series: pd.Series, order, sorder, test_start: str,
+                       exog: pd.DataFrame | None = None, exog_test: str = "aktual") -> dict:
+    """Latih pada data training, prakirakan seluruh periode uji.
+
+    exog_test: "aktual" -> eksogen periode uji memakai observasi (skenario eksogen diketahui);
+               "klimatologi" -> memakai rata-rata bulanan data training (skenario realistis).
+    """
     train, test = split(series, test_start)
-    res = fit_sarima(train, order, sorder)
-    pred = res.get_forecast(steps=len(test)).predicted_mean.clip(lower=0)
+    ex_tr = ex_te = None
+    if exog is not None:
+        ex_tr = exog.loc[train.index]
+        ex_te = exog.loc[test.index] if exog_test == "aktual" else exog_climatology(ex_tr, test.index)
+    res = fit_sarima(train, order, sorder, ex_tr)
+    pred = res.get_forecast(steps=len(test), exog=ex_te).predicted_mean.clip(lower=0)
     pred.index = test.index
     lb = acorr_ljungbox(res.resid.dropna(), lags=[12], return_df=True)
     return {
+        "kind": "SARIMAX" if exog is not None else "SARIMA",
         "train": train, "test": test, "pred": pred, "result": res,
         "metrics": metrics(test, pred),
         "aic": res.aic, "bic": res.bic, "llf": res.llf,
         "ljungbox_p": float(lb["lb_pvalue"].iloc[0]),
         "fitted": res.fittedvalues.clip(lower=0),
+        "resid": res.resid.iloc[sorder[-1]:],
     }
 
 
-def forecast_future(series: pd.Series, order, sorder, steps: int) -> pd.DataFrame:
-    res = fit_sarima(series, order, sorder)
-    fc = res.get_forecast(steps=steps)
+def forecast_future(series: pd.Series, order, sorder, steps: int,
+                    exog: pd.DataFrame | None = None) -> pd.DataFrame:
+    res = fit_sarima(series, order, sorder, exog)
+    fut = pd.date_range(series.index[-1] + pd.offsets.MonthBegin(), periods=steps, freq="MS")
+    fc = res.get_forecast(steps=steps, exog=None if exog is None else exog_climatology(exog, fut))
     ci = fc.conf_int(alpha=0.05)
     return pd.DataFrame({
-        "Prediksi (mm)": fc.predicted_mean.clip(lower=0),
-        "Batas Bawah 95%": ci.iloc[:, 0].clip(lower=0),
-        "Batas Atas 95%": ci.iloc[:, 1].clip(lower=0),
-    })
+        "Prediksi (mm)": fc.predicted_mean.clip(lower=0).values,
+        "Batas Bawah 95%": ci.iloc[:, 0].clip(lower=0).values,
+        "Batas Atas 95%": ci.iloc[:, 1].clip(lower=0).values,
+    }, index=fut)
 
 
-def model_name(order, sorder) -> str:
+def model_name(order, sorder, exog_cols=None) -> str:
     p, d, q = order
     P, D, Q, s = sorder
-    return f"SARIMA({p},{d},{q})({P},{D},{Q}){s}"
+    base = f"({p},{d},{q})({P},{D},{Q}){s}"
+    return f"SARIMAX{base} + {', '.join(exog_cols)}" if exog_cols else f"SARIMA{base}"
