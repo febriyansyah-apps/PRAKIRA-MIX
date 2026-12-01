@@ -1,0 +1,778 @@
+"""
+PRAKIRA - Dashboard Prediksi Curah Hujan Berbasis SARIMA
+Jalankan:  streamlit run app.py
+"""
+from datetime import datetime
+from io import BytesIO
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+from plotly.subplots import make_subplots
+from statsmodels.tsa.seasonal import seasonal_decompose
+
+import config as C
+from utils import model as M
+from utils.data import preprocess, read_file
+from utils.ui import (PLOT_CONFIG, apply_theme_js, footer, img_b64, inject_css, is_dark, kpi_card,
+                      page_header, rows_panel, set_theme, theme,
+                      style_fig, svg_icon)
+
+st.set_page_config(page_title=f"{C.APP_NAME} · {C.APP_TAGLINE}", page_icon=":material/rainy:",
+                   layout="wide")
+# Tema mengikuti pilihan pengguna (Terang/Gelap) yang tersimpan di browser.
+set_theme(st.context.theme.type == "dark")
+T = theme()
+inject_css()
+
+# Menu dikelompokkan per tahap alur kerja (semua menu asli dipertahankan)
+MENU_GROUPS = [
+    ("Ringkasan", [("Dashboard", ":material/space_dashboard:")]),
+    ("Data", [("Upload Data", ":material/upload_file:"),
+              ("Praproses Data", ":material/cleaning_services:")]),
+    ("Analisis", [("Analisis Time Series", ":material/timeline:"),
+                  ("Uji Stasioneritas (ADF)", ":material/query_stats:"),
+                  ("Identifikasi Model", ":material/manage_search:")]),
+    ("Pemodelan", [("Pelatihan Model", ":material/model_training:"),
+                   ("Evaluasi Model", ":material/fact_check:"),
+                   ("Prediksi (Forecast)", ":material/online_prediction:")]),
+    ("Hasil", [("Visualisasi", ":material/insights:"),
+               ("Simpan & Ekspor", ":material/file_download:"),
+               ("Riwayat Prediksi", ":material/history:")]),
+    ("Sistem", [("Pengaturan", ":material/settings:")]),
+]
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+SOFT = T["soft"]
+
+
+def ym(ts) -> str:
+    return f"{MONTHS[ts.month - 1]} {ts.year}"
+
+
+def kategori(mm: float):
+    for bound, name, color in C.CAT_BOUNDS:
+        if mm < bound:
+            return name, color
+    return C.CAT_BOUNDS[-1][1], C.CAT_BOUNDS[-1][2]
+
+
+# ------------------------------------------------------------------ state
+ALL_PAGES = [n for _, items in MENU_GROUPS for n, _ in items]
+
+
+def init_state():
+    ss = st.session_state
+    if "page" not in ss:  # link langsung: ?page=Evaluasi Model
+        qp = st.query_params.get("page")
+        ss.page = qp if qp in ALL_PAGES else "Dashboard"
+    ss.setdefault("history", [])
+    ss.setdefault("test_start", C.TEST_START)
+    ss.setdefault("forecast", None)
+    if "raw" not in ss:
+        p = Path(C.DEFAULT_DATA_PATH)
+        ss.raw = pd.read_csv(p)
+        ss.source = p.name
+
+
+@st.cache_data(show_spinner=False)
+def cached_preprocess(raw: pd.DataFrame, target: str):
+    return preprocess(raw, target)
+
+
+@st.cache_data(show_spinner="Mencari model terbaik (Auto ARIMA)...")
+def cached_grid(train: pd.Series, d: int):
+    return M.grid_search(train, s=C.SEASONAL_PERIOD, d=d, D=1)
+
+
+@st.cache_resource(show_spinner="Melatih model SARIMA...")
+def cached_train(series: pd.Series, order, sorder, test_start):
+    return M.train_and_evaluate(series, order, sorder, test_start)
+
+
+@st.cache_data(show_spinner="Menghitung prakiraan...")
+def cached_forecast(series: pd.Series, order, sorder, steps: int):
+    return M.forecast_future(series, order, sorder, steps)
+
+
+def goto(page):
+    st.session_state.page = page
+    st.query_params["page"] = page
+
+
+def _theme_changed(key: str):
+    """Toggle mode gelap -> simpan pilihan & muat ulang halaman (lihat apply_theme_js)."""
+    st.session_state.want_dark = st.session_state[key]
+    st.session_state._apply_theme = True
+
+
+init_state()
+ss = st.session_state
+monthly, prep_log = cached_preprocess(ss.raw, C.TARGET_COLUMN)
+series = monthly[C.TARGET_COLUMN]
+train_s, test_s = M.split(series, ss.test_start)
+
+if "order" not in ss:
+    best = cached_grid(train_s, 0).iloc[0]
+    ss.order = tuple(int(x) for x in best["order"])
+    ss.sorder = tuple(int(x) for x in best["sorder"])
+res = cached_train(series, ss.order, ss.sorder, ss.test_start)
+mname = M.model_name(ss.order, ss.sorder)
+p0, p1 = prep_log["periode"]
+clim = series.groupby(series.index.month).mean()  # normal klimatologi per bulan
+
+
+def enrich_forecast(fc: pd.DataFrame) -> pd.DataFrame:
+    """Tambahkan kategori BMKG, sifat hujan (% normal), dan status peringatan dini."""
+    out = fc.copy()
+    normal = np.array([clim.get(i.month, np.nan) for i in out.index])
+    pct = out["Prediksi (mm)"].values / np.where(normal > 0, normal, np.nan) * 100
+    out["Normal (mm)"] = normal
+    out["% Normal"] = pct
+    out["Kategori"] = [kategori(v)[0] for v in out["Prediksi (mm)"]]
+    out["Sifat Hujan"] = np.where(pct < C.SIFAT_LOW, "Bawah Normal",
+                                  np.where(pct > C.SIFAT_HIGH, "Atas Normal", "Normal"))
+    status = []
+    for v, s in zip(out["Prediksi (mm)"], out["Sifat Hujan"]):
+        if v >= 300 or (s == "Atas Normal" and v >= 200):
+            status.append("Waspada hujan lebat / longsor")
+        elif v < 100 and s == "Bawah Normal":
+            status.append("Waspada kekeringan")
+        else:
+            status.append("Aman")
+    out["Peringatan Dini"] = status
+    return out
+
+
+# ------------------------------------------------------------------ sidebar
+with st.sidebar:
+    st.markdown(f"""
+<div class="brand"><img src="{img_b64(C.ORG_LOGO_PATH)}">
+  <div><div class="t1">{C.ORG_NAME}</div><div class="t2">{C.ORG_SUBTITLE}</div></div></div>
+<div class="app"><img src="{img_b64(C.APP_LOGO_PATH)}">
+  <div><div class="t1">{C.APP_NAME}</div><div class="t2">{C.APP_TAGLINE}</div></div></div>
+""", unsafe_allow_html=True)
+    for group, items in MENU_GROUPS:
+        st.markdown(f'<div class="nav-group">{group}</div>', unsafe_allow_html=True)
+        for name, icon in items:
+            st.button(name, icon=icon, key=f"nav_{name}", on_click=goto, args=(name,),
+                      type="primary" if ss.page == name else "secondary", width="stretch")
+    st.markdown(f"""
+<div class="dsinfo"><b>Informasi Dataset</b><br>
+<span>Dataset</span>{ss.source}<br>
+<span>Periode</span>{ym(p0)} – {ym(p1)}<br>
+<span>Observasi</span>{len(series)} bulan<br>
+<span>Sumber</span>{C.DATASET_SOURCE}</div>""", unsafe_allow_html=True)
+    with st.container(key="theme_row"):
+        st.toggle(":material/dark_mode: Mode gelap", value=is_dark(), key="sb_dark",
+                  on_change=_theme_changed, args=("sb_dark",))
+
+
+# ------------------------------------------------------------------ helpers
+def show(fig, where=st, **kw):
+    return where.plotly_chart(fig, width="stretch", config=PLOT_CONFIG, **kw)
+
+
+RANGE_BTNS = dict(buttons=[dict(count=1, label="1T", step="year", stepmode="backward"),
+                           dict(count=3, label="3T", step="year", stepmode="backward"),
+                           dict(count=5, label="5T", step="year", stepmode="backward"),
+                           dict(step="all", label="Semua")],
+                  bgcolor=T["rs_bg"], activecolor=T["rs_active"], font=dict(size=11), x=0, y=1.02)
+
+
+def line_actual(height=300, title="Curah Hujan Aktual", rangeslider=False):
+    fig = go.Figure(go.Scatter(x=series.index, y=series, name="Aktual",
+                               line=dict(color=C.ACTUAL_COLOR, width=1.8),
+                               hovertemplate="%{y:.1f} mm"))
+    fig.update_yaxes(title="Curah Hujan (mm)")
+    if rangeslider:
+        fig.update_xaxes(rangeslider=dict(visible=True, thickness=.06), rangeselector=RANGE_BTNS)
+    return style_fig(fig, title, height)
+
+
+def line_test(height=300, title="Aktual vs Prediksi (Data Uji)"):
+    fig = go.Figure()
+    fig.add_scatter(x=res["test"].index, y=res["test"], name="Aktual", mode="lines+markers",
+                    line=dict(color=C.ACTUAL_COLOR, width=2), marker=dict(size=5),
+                    hovertemplate="%{y:.1f} mm")
+    fig.add_scatter(x=res["pred"].index, y=res["pred"], name="Prediksi", mode="lines+markers",
+                    line=dict(color=C.PRED_COLOR, width=2, dash="dash"), marker=dict(size=5),
+                    hovertemplate="%{y:.1f} mm")
+    fig.update_yaxes(title="Curah Hujan (mm)")
+    return style_fig(fig, title, height)
+
+
+def fmt(x, n=2):
+    return f"{x:,.{n}f}"
+
+
+def to_excel(sheets: dict) -> bytes:
+    buf = BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        for name, df in sheets.items():
+            df.to_excel(w, sheet_name=name[:31])
+    return buf.getvalue()
+
+
+def model_quality(mape_or_smape: float):
+    if mape_or_smape < 10:
+        return "Sangat baik", "#15803D"
+    if mape_or_smape < 20:
+        return "Baik", "#16A34A"
+    if mape_or_smape < 50:
+        return "Cukup", "#B45309"
+    return "Lemah", "#DC2626"
+
+
+def forecast_figure(fc, hist_months=36, height=400, title="Prakiraan Curah Hujan"):
+    fig = go.Figure()
+    hist = series[-hist_months:]
+    fig.add_scatter(x=hist.index, y=hist, name="Aktual", line=dict(color=C.ACTUAL_COLOR, width=2),
+                    hovertemplate="%{y:.1f} mm")
+    fig.add_scatter(x=fc.index, y=fc["Batas Atas 95%"], mode="lines", line=dict(width=0),
+                    showlegend=False, hoverinfo="skip")
+    fig.add_scatter(x=fc.index, y=fc["Batas Bawah 95%"], mode="lines", fill="tonexty",
+                    line=dict(width=0), fillcolor="rgba(249,115,22,.14)", name="Interval 95%",
+                    hoverinfo="skip")
+    fig.add_scatter(x=fc.index, y=[clim[i.month] for i in fc.index], name="Normal",
+                    mode="lines", line=dict(color=SOFT, width=1.4, dash="dot"),
+                    hovertemplate="%{y:.1f} mm")
+    fig.add_scatter(x=fc.index, y=fc["Prediksi (mm)"], name="Prediksi", mode="lines+markers",
+                    line=dict(color=C.PRED_COLOR, width=2.4), marker=dict(size=6),
+                    hovertemplate="%{y:.1f} mm")
+    fig.add_vline(x=series.index[-1], line_dash="dot", line_color=T["faint"])
+    fig.update_yaxes(title="Curah Hujan (mm)")
+    return style_fig(fig, title, height)
+
+
+adf = M.adf_test(series)
+adf_s = M.adf_test(series.diff(C.SEASONAL_PERIOD))
+met = res["metrics"]
+page = ss.page
+
+# ================================================================== PAGES
+if page == "Dashboard":
+    page_header("Dashboard", "Ringkasan interaktif curah hujan, performa model, dan prakiraan ke depan.",
+                chip=f"Model aktif · {mname}")
+
+    # ---- Filter global dashboard
+    years = sorted(int(y) for y in series.index.year.unique())
+    with st.container(border=True):
+        f = st.columns([2, 2.6, 1.2])
+        yr0, yr1 = f[0].select_slider("Rentang tahun", options=years, value=(years[0], years[-1]),
+                                      key="dash_years")
+        overlays = f[1].pills("Lapisan grafik", ["Rata-rata 12 bln", "Fitted model", "Prakiraan"],
+                              selection_mode="multi", default=["Rata-rata 12 bln", "Prakiraan"],
+                              key="dash_overlay")
+        horizon = f[2].select_slider("Horizon prakiraan", options=[3, 6, 12, 18, 24], value=12,
+                                     format_func=lambda v: f"{v} bln", key="dash_h")
+    sub = series[(series.index.year >= yr0) & (series.index.year <= yr1)]
+    annual = sub.groupby(sub.index.year).sum()
+    fc = enrich_forecast(cached_forecast(series, ss.order, ss.sorder, horizon))
+
+    # ---- KPI
+    c = st.columns(4)
+    with c[0]:
+        kpi_card("rain", "#2563EB", "Total Curah Hujan", f"{fmt(sub.sum(), 0)} mm",
+                 f"{len(sub)} bulan · {yr0}–{yr1}", spark=annual.values)
+    with c[1]:
+        wet, dry = sub.idxmax(), sub.idxmin()
+        kpi_card("droplet", "#0891B2", "Rata-rata Bulanan", f"{fmt(sub.mean(), 1)} mm",
+                 f"Puncak {ym(wet)} ({fmt(sub.max(), 0)} mm)", spark=sub.values[-36:])
+    with c[2]:
+        q, qc = model_quality(met["sMAPE"])
+        kpi_card("target", "#7C3AED", "Akurasi Model (sMAPE)", f"{fmt(met['sMAPE'])} %",
+                 f"MAPE {fmt(met['MAPE'], 1)} % · R² {fmt(met['R2'], 3)}", tag=(q, qc),
+                 spark=(res["test"] - res["pred"]).abs().values)
+    with c[3]:
+        nxt = fc.iloc[0]
+        cat, cc = kategori(nxt["Prediksi (mm)"])
+        kpi_card("trend", C.PRED_COLOR, f"Prakiraan {ym(fc.index[0])}",
+                 f"{fmt(nxt['Prediksi (mm)'], 0)} mm", f"{nxt['Sifat Hujan']} ·",
+                 tag=(cat, cc), spark=fc["Prediksi (mm)"].values)
+
+    st.write("")
+    left, right = st.columns([2.25, 1])
+    with left, st.container(border=True):
+        t1, t2, t3 = st.tabs([":material/show_chart: Tren", ":material/compare_arrows: Aktual vs Prediksi",
+                              ":material/calendar_month: Pola Musiman"])
+        with t1:
+            fig = go.Figure()
+            fig.add_scatter(x=sub.index, y=sub, name="Aktual", line=dict(color=C.ACTUAL_COLOR, width=1.8),
+                            hovertemplate="%{y:.1f} mm")
+            if "Rata-rata 12 bln" in (overlays or []):
+                ma = series.rolling(12, center=True).mean().reindex(sub.index)
+                fig.add_scatter(x=ma.index, y=ma, name="Rata-rata 12 bln",
+                                line=dict(color=T["ink"], width=2), hovertemplate="%{y:.1f} mm")
+            if "Fitted model" in (overlays or []):
+                fv = res["fitted"].iloc[C.SEASONAL_PERIOD:].reindex(sub.index).dropna()
+                fig.add_scatter(x=fv.index, y=fv, name="Fitted", line=dict(color="#10B981", width=1.4),
+                                hovertemplate="%{y:.1f} mm")
+            if "Prakiraan" in (overlays or []) and yr1 == years[-1]:
+                fig.add_scatter(x=fc.index, y=fc["Batas Atas 95%"], mode="lines", line=dict(width=0),
+                                showlegend=False, hoverinfo="skip")
+                fig.add_scatter(x=fc.index, y=fc["Batas Bawah 95%"], mode="lines", fill="tonexty",
+                                line=dict(width=0), fillcolor="rgba(249,115,22,.14)",
+                                name="Interval 95%", hoverinfo="skip")
+                fig.add_scatter(x=fc.index, y=fc["Prediksi (mm)"], name="Prakiraan",
+                                line=dict(color=C.PRED_COLOR, width=2.2, dash="dash"),
+                                hovertemplate="%{y:.1f} mm")
+            fig.update_xaxes(rangeselector=RANGE_BTNS)
+            fig.update_yaxes(title="mm / bulan")
+            show(style_fig(fig, "", 360))
+        with t2:
+            fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[.7, .3],
+                                vertical_spacing=.06)
+            fig.add_scatter(x=res["test"].index, y=res["test"], name="Aktual", mode="lines+markers",
+                            line=dict(color=C.ACTUAL_COLOR, width=2), row=1, col=1,
+                            hovertemplate="%{y:.1f} mm")
+            fig.add_scatter(x=res["pred"].index, y=res["pred"], name="Prediksi", mode="lines+markers",
+                            line=dict(color=C.PRED_COLOR, width=2, dash="dash"), row=1, col=1,
+                            hovertemplate="%{y:.1f} mm")
+            err = res["test"] - res["pred"]
+            fig.add_bar(x=err.index, y=err, name="Error", row=2, col=1, hovertemplate="%{y:.1f} mm",
+                        marker_color=np.where(err >= 0, "#60A5FA", "#FDBA74"))
+            fig.update_yaxes(title_text="mm", row=1, col=1)
+            fig.update_yaxes(title_text="Error", row=2, col=1)
+            show(style_fig(fig, "", 360))
+        with t3:
+            sel_year = st.segmented_control("Bandingkan tahun", years[::-1][:6], default=years[-1],
+                                            key="dash_season_year") or years[-1]
+            g = series.groupby(series.index.month)
+            fig = go.Figure()
+            fig.add_scatter(x=MONTHS, y=g.max().values, mode="lines", line=dict(width=0),
+                            showlegend=False, hoverinfo="skip")
+            fig.add_scatter(x=MONTHS, y=g.min().values, mode="lines", fill="tonexty", line=dict(width=0),
+                            fillcolor="rgba(37,99,235,.08)", name="Rentang min–maks", hoverinfo="skip")
+            fig.add_bar(x=MONTHS, y=clim.values, name="Normal", marker_color=T["bar_soft"],
+                        hovertemplate="%{y:.1f} mm")
+            yv = series[series.index.year == sel_year]
+            fig.add_scatter(x=[MONTHS[m - 1] for m in yv.index.month], y=yv.values, name=str(sel_year),
+                            mode="lines+markers", line=dict(color=C.PRED_COLOR, width=2.4),
+                            hovertemplate="%{y:.1f} mm")
+            fig.update_yaxes(title="mm / bulan")
+            show(style_fig(fig, "", 318))
+
+    with right, st.container(border=True):
+        warn_n = int((fc["Peringatan Dini"] != "Aman").sum())
+        st.markdown(f'<div class="panel-title">{svg_icon("alert", 17, C.PRED_COLOR)}'
+                    f'Prakiraan & Peringatan Dini</div>'
+                    f'<div style="font-size:12px;color:var(--muted);margin:-4px 0 8px">'
+                    f'{horizon} bulan ke depan · {warn_n} bulan perlu diwaspadai</div>',
+                    unsafe_allow_html=True)
+        mx = max(fc["Batas Atas 95%"].max(), 1)
+        rows = []
+        for idx, r in fc.head(6).iterrows():
+            cat, cc = kategori(r["Prediksi (mm)"])
+            w = r["Peringatan Dini"]
+            wc = "#DC2626" if "lebat" in w else "#B45309" if "kering" in w else "#15803D"
+            rows.append(
+                f'<div class="fc-row"><span class="m">{ym(idx)}</span>'
+                f'<div style="flex:1;margin:0 10px"><div style="display:flex;justify-content:space-between">'
+                f'<span class="tag" style="background:{cc}1A;color:{cc}">{cat}</span>'
+                f'<span class="v">{fmt(r["Prediksi (mm)"], 0)} mm</span></div>'
+                f'<div class="bar"><div style="width:{min(r["Prediksi (mm)"] / mx * 100, 100):.0f}%;'
+                f'background:{cc}"></div></div>'
+                f'<div style="font-size:11px;color:{wc};margin-top:3px">{r["Sifat Hujan"]} '
+                f'({fmt(r["% Normal"], 0)}%) · {w}</div></div></div>')
+        st.markdown("".join(rows), unsafe_allow_html=True)
+        st.caption("Kategori & sifat hujan mengikuti klasifikasi BMKG (normal = rata-rata bulan yang sama).")
+        st.button("Lihat prakiraan lengkap", icon=":material/arrow_forward:", width="stretch",
+                  on_click=goto, args=("Prediksi (Forecast)",), key="dash_go_fc")
+
+    # ---- Drill-down: klik tahun -> rincian bulanan
+    st.write("")
+    c = st.columns([1, 1.35])
+    with c[0], st.container(border=True):
+        all_annual = series.groupby(series.index.year).sum()
+        fig = go.Figure(go.Bar(
+            x=[str(y) for y in all_annual.index], y=all_annual.values,
+            marker_color=[C.ACTUAL_COLOR if yr0 <= y <= yr1 else T["faint"] for y in all_annual.index],
+            hovertemplate="%{x}: %{y:,.0f} mm<extra></extra>"))
+        fig.add_hline(y=all_annual.mean(), line_dash="dot", line_color=T["ink"], opacity=.5)
+        fig.update_layout(clickmode="event+select")
+        ev = show(style_fig(fig, "Total Tahunan · klik untuk rincian", 350, unified=False),
+                  on_select="rerun", selection_mode="points", key="dash_annual")
+    pts = (ev or {}).get("selection", {}).get("points", []) if ev else []
+    pick = int(pts[0]["x"]) if pts else years[-1]
+    with c[1], st.container(border=True):
+        yv = series[series.index.year == pick]
+        anom = yv.values - clim.reindex(yv.index.month).values
+        fig = make_subplots(specs=[[{"secondary_y": True}]])
+        fig.add_bar(x=[MONTHS[m - 1] for m in yv.index.month], y=yv.values, name=str(pick),
+                    marker_color=[kategori(v)[1] for v in yv.values], hovertemplate="%{y:.1f} mm")
+        fig.add_scatter(x=MONTHS, y=clim.values, name="Normal", mode="lines+markers",
+                        line=dict(color=T["ink"], width=1.6, dash="dot"), marker=dict(size=4),
+                        hovertemplate="%{y:.1f} mm")
+        fig.add_scatter(x=[MONTHS[m - 1] for m in yv.index.month], y=anom, name="Anomali",
+                        mode="markers", marker=dict(color=C.PRED_COLOR, size=7, symbol="diamond"),
+                        hovertemplate="%{y:+.1f} mm", secondary_y=True)
+        fig.update_yaxes(title_text="mm", secondary_y=False)
+        fig.update_yaxes(title_text="Anomali (mm)", secondary_y=True, showgrid=False)
+        style_fig(fig, f"Rincian Bulanan {pick} · warna = kategori BMKG", 320)
+        fig.update_layout(legend=dict(orientation="h", y=-0.2, yanchor="top", x=0, xanchor="left"),
+                          margin=dict(b=70), height=350)
+        show(fig)
+
+    # ---- Panel ringkasan
+    st.write("")
+    c = st.columns(3)
+    with c[0]:
+        rows_panel("Hasil Evaluasi Model", [
+            ("MAE", f"{fmt(met['MAE'])} mm"), ("RMSE", f"{fmt(met['RMSE'])} mm"),
+            ("MAPE", f"{fmt(met['MAPE'])} %"), ("sMAPE", f"{fmt(met['sMAPE'])} %"),
+            ("R²", fmt(met["R2"], 4))], icon="target")
+    with c[1]:
+        ok = adf_s["Stasioner"]
+        rows_panel("Uji Stasioneritas (ADF)", [
+            ("ADF Statistic", fmt(adf_s["ADF Statistic"], 4)), ("p-value", fmt(adf_s["p-value"], 4)),
+            ("Critical Value 1%", fmt(adf_s["Critical Value 1%"], 4)),
+            ("Critical Value 5%", fmt(adf_s["Critical Value 5%"], 4)),
+            ("Critical Value 10%", fmt(adf_s["Critical Value 10%"], 4))],
+            badge=("Stasioner setelah differencing musiman (D = 1)" if ok else "Data belum stasioner"),
+            warn=not ok, icon="activity")
+    with c[2]:
+        rows_panel("Informasi Model", [
+            ("Model", mname), ("AIC", fmt(res["aic"])), ("BIC", fmt(res["bic"])),
+            ("Ljung-Box p (lag 12)", fmt(res["ljungbox_p"], 4)),
+            ("Data Training", f"{ym(res['train'].index[0])} – {ym(res['train'].index[-1])}"),
+            ("Data Testing", f"{ym(res['test'].index[0])} – {ym(res['test'].index[-1])}")],
+            badge=("Residual acak (white noise)" if res["ljungbox_p"] > .05
+                   else "Residual masih berpola"), warn=res["ljungbox_p"] <= .05, icon="cpu")
+
+    st.write("")
+    st.markdown('<div class="panel-title">Aksi Cepat</div>', unsafe_allow_html=True)
+    acts = [("Upload", ":material/upload_file:", "Upload Data"),
+            ("Analisis", ":material/timeline:", "Analisis Time Series"),
+            ("Uji ADF", ":material/query_stats:", "Uji Stasioneritas (ADF)"),
+            ("ARIMA", ":material/auto_awesome:", "Identifikasi Model"),
+            ("Training", ":material/model_training:", "Pelatihan Model"),
+            ("Forecast", ":material/online_prediction:", "Prediksi (Forecast)"),
+            ("Ekspor", ":material/file_download:", "Simpan & Ekspor")]
+    cols = st.columns(len(acts))
+    for i, (col, (lbl, ic, target)) in enumerate(zip(cols, acts)):
+        with col.container(key=f"qa_wrap_{i}"):
+            st.button(lbl, icon=ic, on_click=goto, args=(target,), width="stretch", key=f"qa_{i}")
+
+elif page == "Upload Data":
+    page_header("Upload Data", "Masukkan dataset curah hujan untuk dianalisis dan dimodelkan.")
+    _, mid, _ = st.columns([1, 2, 1])
+    with mid, st.container(border=True):
+        st.markdown(f"<div style='text-align:center;margin:6px 0'>{svg_icon('upload', 40, C.PRIMARY, 1.6)}</div>"
+                    "<h3 style='text-align:center;margin:0'>Upload Dataset Curah Hujan</h3>"
+                    "<p style='text-align:center;color:var(--muted)'>Format Excel (.xlsx) atau CSV (.csv). "
+                    "Wajib ada kolom tanggal dan kolom "
+                    f"<b>{C.TARGET_COLUMN}</b> (curah hujan, mm). Data harian otomatis "
+                    "diubah menjadi bulanan.</p>", unsafe_allow_html=True)
+        up = st.file_uploader("Drag & drop file di sini", type=["csv", "xlsx"])
+        st.caption(f"Ukuran maksimal file: {C.MAX_UPLOAD_MB} MB")
+        if up is not None:
+            try:
+                df = read_file(up.name, up.getvalue())
+                if C.TARGET_COLUMN not in df.columns:
+                    st.error(f"Kolom '{C.TARGET_COLUMN}' tidak ditemukan. Kolom: {list(df.columns)}")
+                else:
+                    st.dataframe(df.head(10), width="stretch")
+                    if st.button("Gunakan dataset ini", type="primary", width="stretch",
+                                 icon=":material/check_circle:"):
+                        ss.raw, ss.source = df, up.name
+                        for k in ("order", "sorder", "forecast"):
+                            ss.pop(k, None)
+                        st.toast("Dataset dipakai. Model dihitung ulang.", icon=":material/check_circle:")
+                        st.rerun()
+            except Exception as e:
+                st.error(f"Gagal membaca file: {e}")
+        if st.button("Kembalikan ke dataset bawaan", width="stretch", icon=":material/restart_alt:"):
+            for k in ("raw", "order", "sorder", "forecast"):
+                ss.pop(k, None)
+            st.rerun()
+    st.subheader("Data yang sedang dipakai")
+    st.caption(f"{ss.source} — {len(ss.raw):,} baris, {ss.raw.shape[1]} kolom")
+    st.dataframe(ss.raw.head(20), width="stretch")
+
+elif page == "Praproses Data":
+    page_header("Praproses Data", "Pembersihan data dan agregasi ke data bulanan.")
+    c = st.columns(4)
+    with c[0]:
+        kpi_card("file", "#2563EB", "Baris Awal", f"{prep_log['baris_awal']:,}", prep_log["frekuensi_asal"])
+    with c[1]:
+        kpi_card("alert", "#DC2626", "Nilai Kosong", f"{prep_log['nilai_kosong']}", "diinterpolasi")
+    with c[2]:
+        kpi_card("minus", "#F59E0B", "Nilai Negatif", f"{prep_log['nilai_negatif']}", "dijadikan 0 mm")
+    with c[3]:
+        kpi_card("calendar", "#16A34A", "Data Bulanan", f"{prep_log['jumlah_bulan']}", "hasil agregasi")
+    st.write("")
+    st.markdown(f"""
+**Langkah praproses:**
+1. Konversi kolom tanggal, urutkan, hapus tanggal tidak valid ({prep_log['tanggal_tidak_valid']}) dan duplikat ({prep_log['duplikat']}).
+2. Isi nilai kosong dengan interpolasi linier.
+3. Nilai curah hujan negatif (artefak reanalysis ERA5) dijadikan 0.
+4. Agregasi bulanan: **{C.TARGET_COLUMN} dijumlah** (mm/bulan), variabel lain **dirata-rata**.
+""")
+    st.subheader("Data bulanan hasil praproses")
+    st.dataframe(monthly.round(2), width="stretch", height=380)
+    st.subheader("Statistik deskriptif")
+    st.dataframe(monthly.describe().T.round(2), width="stretch")
+
+elif page == "Analisis Time Series":
+    page_header("Analisis Time Series", "Pola tren dan musiman curah hujan bulanan.")
+    show(line_actual(380, "Curah Hujan Bulanan", rangeslider=True))
+    c = st.columns(2)
+    dfm = series.to_frame("RR")
+    dfm["Bulan"] = pd.Categorical([MONTHS[m - 1] for m in dfm.index.month], MONTHS, ordered=True)
+    fig = px.box(dfm.sort_values("Bulan"), x="Bulan", y="RR", color_discrete_sequence=[C.ACTUAL_COLOR])
+    show(style_fig(fig, "Sebaran Curah Hujan per Bulan", unified=False), c[0])
+    yearly = series.groupby(series.index.year).sum()
+    fig = px.bar(x=yearly.index, y=yearly.values, labels={"x": "Tahun", "y": "Total (mm)"},
+                 color_discrete_sequence=[C.ACTUAL_COLOR])
+    show(style_fig(fig, "Total Curah Hujan Tahunan"), c[1])
+    dec = seasonal_decompose(series, model="additive", period=C.SEASONAL_PERIOD)
+    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=.06,
+                        subplot_titles=("Tren", "Musiman", "Residual"))
+    for i, comp in enumerate([dec.trend, dec.seasonal, dec.resid], start=1):
+        fig.add_scatter(x=comp.index, y=comp, line=dict(color=C.ACTUAL_COLOR, width=1.6),
+                        showlegend=False, row=i, col=1, hovertemplate="%{y:.1f}")
+    show(style_fig(fig, "Dekomposisi Aditif", 560))
+
+elif page == "Uji Stasioneritas (ADF)":
+    page_header("Uji Stasioneritas (ADF)", "Augmented Dickey-Fuller test. H0: data tidak stasioner.")
+    c = st.columns(2)
+    for col, title, r in [(c[0], "Data Asli", adf), (c[1], f"Setelah Differencing Musiman (lag {C.SEASONAL_PERIOD})", adf_s)]:
+        with col:
+            rows_panel(title, [(k, fmt(v, 4) if isinstance(v, float) else str(v))
+                               for k, v in r.items() if k != "Stasioner"],
+                       badge="Stasioner (p < 0,05)" if r["Stasioner"] else "Tidak stasioner (p ≥ 0,05)",
+                       warn=not r["Stasioner"], icon="activity")
+    st.write("")
+    st.info("Kesimpulan: jika data asli belum stasioner tetapi stasioner setelah differencing musiman, "
+            "gunakan d = 0 dan D = 1 pada model SARIMA.", icon=":material/lightbulb:")
+    fig = go.Figure(go.Scatter(x=series.index, y=series.diff(C.SEASONAL_PERIOD),
+                               line=dict(color=C.ACTUAL_COLOR), hovertemplate="%{y:.1f}"))
+    show(style_fig(fig, "Seri setelah differencing musiman"))
+
+elif page == "Identifikasi Model":
+    page_header("Identifikasi Model", "Plot ACF/PACF dan pencarian model otomatis (Auto ARIMA).")
+    a, p, conf = M.acf_pacf(series.diff(C.SEASONAL_PERIOD))
+    c = st.columns(2)
+    for col, vals, title in [(c[0], a, "ACF"), (c[1], p, "PACF")]:
+        fig = go.Figure(go.Bar(x=list(range(len(vals))), y=vals, hovertemplate="lag %{x}: %{y:.3f}<extra></extra>",
+                               marker_color=[C.PRED_COLOR if abs(v) > conf and i else C.ACTUAL_COLOR
+                                             for i, v in enumerate(vals)]))
+        fig.add_hline(y=conf, line_dash="dash", line_color="#DC2626")
+        fig.add_hline(y=-conf, line_dash="dash", line_color="#DC2626")
+        fig.update_xaxes(title="Lag")
+        show(style_fig(fig, f"{title} (setelah differencing musiman)", unified=False), col)
+    st.caption("Batang oranye = lag signifikan (di luar batas kepercayaan 95%).")
+    st.subheader("Auto ARIMA – kandidat model (urut AIC)")
+    grid = cached_grid(train_s, 0)
+    st.dataframe(grid[["Model", "AIC", "BIC"]].round(2), width="stretch", height=320)
+    if st.button(f"Pakai model terbaik: {grid.iloc[0]['Model']}", type="primary",
+                 icon=":material/auto_awesome:"):
+        ss.order = tuple(int(x) for x in grid.iloc[0]["order"])
+        ss.sorder = tuple(int(x) for x in grid.iloc[0]["sorder"])
+        st.toast("Model diterapkan. Lihat menu Evaluasi Model.", icon=":material/check_circle:")
+        st.rerun()
+
+elif page == "Pelatihan Model":
+    page_header("Pelatihan Model", "Atur parameter SARIMA(p,d,q)(P,D,Q)s lalu latih model.")
+    with st.form("train"):
+        c = st.columns(6)
+        p_ = c[0].number_input("p", 0, 5, ss.order[0]); d_ = c[1].number_input("d", 0, 2, ss.order[1])
+        q_ = c[2].number_input("q", 0, 5, ss.order[2]); P_ = c[3].number_input("P", 0, 3, ss.sorder[0])
+        D_ = c[4].number_input("D", 0, 2, ss.sorder[1]); Q_ = c[5].number_input("Q", 0, 3, ss.sorder[2])
+        years = sorted(set(series.index.year))
+        ts = st.selectbox("Data testing mulai tahun", years[2:], index=years[2:].index(int(ss.test_start[:4]))
+                          if int(ss.test_start[:4]) in years[2:] else len(years[2:]) - 2)
+        if st.form_submit_button("Train Model", type="primary", icon=":material/play_arrow:"):
+            ss.order, ss.sorder = (p_, d_, q_), (P_, D_, Q_, C.SEASONAL_PERIOD)
+            ss.test_start = f"{ts}-01-01"
+            st.rerun()
+    st.success(f"Model aktif: **{mname}** — training {len(res['train'])} bulan, testing {len(res['test'])} bulan.",
+               icon=":material/check_circle:")
+    c = st.columns(4)
+    c[0].metric("AIC", fmt(res["aic"]), border=True); c[1].metric("BIC", fmt(res["bic"]), border=True)
+    c[2].metric("Log Likelihood", fmt(res["llf"]), border=True)
+    c[3].metric("Ljung-Box p (lag 12)", fmt(res["ljungbox_p"], 4), border=True)
+    with st.expander("Ringkasan statistik model (statsmodels)"):
+        st.text(res["result"].summary().as_text())
+
+elif page == "Evaluasi Model":
+    page_header("Evaluasi Model", f"Kinerja {mname} pada data testing.", chip=mname)
+    c = st.columns(5)
+    for col, (k, v, u) in zip(c, [("MAE", met["MAE"], " mm"), ("RMSE", met["RMSE"], " mm"),
+                                  ("MAPE", met["MAPE"], " %"), ("sMAPE", met["sMAPE"], " %"),
+                                  ("R²", met["R2"], "")]):
+        col.metric(k, fmt(v, 4 if k == "R²" else 2) + u, border=True)
+    st.caption("Catatan: MAPE bisa sangat besar pada bulan kering (curah hujan mendekati 0 mm), "
+               "karena itu sMAPE ikut ditampilkan sebagai pembanding.")
+    show(line_test(360))
+    resid = res["result"].resid[C.SEASONAL_PERIOD:]
+    c = st.columns(3)
+    fig = go.Figure(go.Scatter(x=resid.index, y=resid, line=dict(color=C.ACTUAL_COLOR), hovertemplate="%{y:.1f}"))
+    show(style_fig(fig, "Residual Model (Training)"), c[0])
+    fig = px.histogram(resid, nbins=25, color_discrete_sequence=[C.ACTUAL_COLOR])
+    fig.update_layout(showlegend=False)
+    show(style_fig(fig, "Distribusi Residual", unified=False), c[1])
+    fig = px.scatter(x=res["test"], y=res["pred"], labels={"x": "Aktual (mm)", "y": "Prediksi (mm)"},
+                     color_discrete_sequence=[C.PRED_COLOR])
+    lim = float(max(res["test"].max(), res["pred"].max()))
+    fig.add_shape(type="line", x0=0, y0=0, x1=lim, y1=lim, line=dict(color=SOFT, dash="dot"))
+    show(style_fig(fig, "Aktual vs Prediksi (garis ideal)", unified=False), c[2])
+    tbl = pd.DataFrame({"Aktual (mm)": res["test"], "Prediksi (mm)": res["pred"]})
+    tbl["Error (mm)"] = tbl["Aktual (mm)"] - tbl["Prediksi (mm)"]
+    tbl.index = [ym(i) for i in tbl.index]
+    tbl.index.name = "Bulan"
+    st.dataframe(tbl.round(2), width="stretch")
+
+elif page == "Prediksi (Forecast)":
+    page_header("Prediksi (Forecast)", f"Prakiraan curah hujan dengan {mname} (dilatih ulang pada seluruh data).",
+                chip=mname)
+    c = st.columns([3, 1])
+    h = c[0].slider("Jumlah bulan ke depan", 1, 36, 12)
+    c[1].write("")
+    if c[1].button("Jalankan Forecast", type="primary", width="stretch", icon=":material/play_arrow:"):
+        ss.forecast = cached_forecast(series, ss.order, ss.sorder, h)
+        ss.history.append({"Waktu": datetime.now().strftime("%Y-%m-%d %H:%M"), "Dataset": ss.source,
+                           "Model": mname, "Horizon (bulan)": h,
+                           "Periode": f"{ym(ss.forecast.index[0])} – {ym(ss.forecast.index[-1])}",
+                           "Rata-rata Prediksi (mm)": round(ss.forecast.iloc[:, 0].mean(), 2),
+                           "MAPE Uji (%)": round(met["MAPE"], 2)})
+        st.toast("Forecast selesai dan disimpan ke riwayat.", icon=":material/check_circle:")
+    fc = ss.forecast
+    if fc is not None:
+        efc = enrich_forecast(fc)
+        k = st.columns(4)
+        k[0].metric("Total prakiraan", f"{fmt(efc['Prediksi (mm)'].sum(), 0)} mm", border=True)
+        k[1].metric("Bulan terbasah", ym(efc["Prediksi (mm)"].idxmax()),
+                    f"{fmt(efc['Prediksi (mm)'].max(), 0)} mm", delta_color="off", border=True)
+        k[2].metric("Waspada hujan lebat", int(efc["Peringatan Dini"].str.contains("lebat").sum()), border=True)
+        k[3].metric("Waspada kekeringan", int(efc["Peringatan Dini"].str.contains("kering").sum()), border=True)
+        show(forecast_figure(fc))
+        out = efc[["Prediksi (mm)", "Kategori", "Sifat Hujan", "Peringatan Dini", "% Normal",
+                   "Normal (mm)", "Batas Bawah 95%", "Batas Atas 95%"]].copy()
+        out.index = [ym(i) for i in out.index]
+        st.dataframe(
+            out, width="stretch",
+            column_config={
+                "Prediksi (mm)": st.column_config.ProgressColumn(
+                    "Prediksi (mm)", format="%.1f", min_value=0, max_value=float(out["Batas Atas 95%"].max())),
+                "Batas Bawah 95%": st.column_config.NumberColumn(format="%.1f"),
+                "Batas Atas 95%": st.column_config.NumberColumn(format="%.1f"),
+                "Normal (mm)": st.column_config.NumberColumn(format="%.1f"),
+                "% Normal": st.column_config.NumberColumn(format="%.0f%%"),
+                "Peringatan Dini": st.column_config.TextColumn(width="large"),
+            })
+        st.caption("Kategori BMKG: Rendah < 100, Menengah 100–300, Tinggi 300–500, Sangat Tinggi > 500 mm/bulan. "
+                   f"Sifat hujan: Bawah Normal < {C.SIFAT_LOW}%, Normal {C.SIFAT_LOW}–{C.SIFAT_HIGH}%, "
+                   f"Atas Normal > {C.SIFAT_HIGH}% dari rata-rata bulan yang sama.")
+    else:
+        st.info("Klik **Jalankan Forecast** untuk membuat prediksi.", icon=":material/info:")
+
+elif page == "Visualisasi":
+    page_header("Visualisasi", "Visualisasi tambahan curah hujan dan variabel cuaca.")
+    pv = series.to_frame("RR")
+    pv["Tahun"], pv["Bulan"] = pv.index.year, pv.index.month
+    heat = pv.pivot(index="Tahun", columns="Bulan", values="RR")
+    heat.columns = MONTHS[: heat.shape[1]]
+    fig = px.imshow(heat, color_continuous_scale=T["scale"], aspect="auto", text_auto=".0f",
+                    labels=dict(color="mm", x="Bulan", y="Tahun"))
+    fig.update_yaxes(dtick=1)
+    show(style_fig(fig, "Heatmap Curah Hujan (Tahun × Bulan)", 440, unified=False))
+    c = st.columns(2)
+    fig = px.bar(x=MONTHS, y=clim.values, labels={"x": "Bulan", "y": "Rata-rata (mm)"},
+                 color=clim.values, color_continuous_scale=T["scale"])
+    fig.update_layout(coloraxis_showscale=False)
+    show(style_fig(fig, "Klimatologi Bulanan (Rata-rata)"), c[0])
+    corr = monthly.corr()[C.TARGET_COLUMN].drop(C.TARGET_COLUMN).sort_values()
+    fig = px.bar(x=corr.values, y=corr.index, orientation="h",
+                 color=corr.values, color_continuous_scale="RdBu", range_color=[-1, 1],
+                 labels={"x": "Korelasi", "y": ""}, text=[f"{v:+.2f}" for v in corr.values])
+    fig.update_layout(coloraxis_showscale=False)
+    fig.update_xaxes(range=[-1.15, 1.15])
+    show(style_fig(fig, f"Korelasi {C.TARGET_COLUMN} dengan Variabel Lain", unified=False), c[1])
+    others = [col for col in monthly.columns if col != C.TARGET_COLUMN]
+    if others:
+        var = st.segmented_control("Bandingkan curah hujan dengan", others, default=others[0], key="viz_var") or others[0]
+        fig = make_subplots(specs=[[{"secondary_y": True}]])
+        fig.add_bar(x=series.index, y=series, name=C.TARGET_COLUMN, marker_color=T["bar_soft"],
+                    hovertemplate="%{y:.1f} mm")
+        fig.add_scatter(x=monthly.index, y=monthly[var], name=var, line=dict(color=C.PRED_COLOR, width=2),
+                        secondary_y=True, hovertemplate="%{y:.2f}")
+        fig.update_yaxes(title_text="mm", secondary_y=False)
+        fig.update_yaxes(title_text=var, secondary_y=True, showgrid=False)
+        show(style_fig(fig, f"{C.TARGET_COLUMN} vs {var}", 360))
+    st.caption("Keterangan: T2M suhu, D2M titik embun, RH kelembapan, WS10 angin, SP tekanan, "
+               "SSR radiasi matahari, ET evapotranspirasi, CC tutupan awan.")
+
+elif page == "Simpan & Ekspor":
+    page_header("Simpan & Ekspor", "Unduh data dan hasil pemodelan.")
+    evalt = pd.DataFrame({"Aktual (mm)": res["test"], "Prediksi (mm)": res["pred"]})
+    mt = pd.DataFrame([{"Model": mname, **{k: round(v, 4) for k, v in met.items()},
+                        "AIC": res["aic"], "BIC": res["bic"]}]).set_index("Model")
+    c = st.columns(3)
+    c[0].download_button("Data Bulanan (CSV)", monthly.to_csv().encode(), "data_bulanan.csv",
+                         width="stretch", icon=":material/download:")
+    c[1].download_button("Hasil Evaluasi (CSV)", evalt.to_csv().encode(), "evaluasi_testing.csv",
+                         width="stretch", icon=":material/download:")
+    if ss.forecast is not None:
+        c[2].download_button("Hasil Forecast (CSV)", enrich_forecast(ss.forecast).to_csv().encode(),
+                             "forecast.csv", width="stretch", icon=":material/download:")
+    else:
+        c[2].button("Forecast belum dibuat", disabled=True, width="stretch", icon=":material/block:")
+    sheets = {"Data Bulanan": monthly, "Evaluasi": evalt, "Metrik": mt}
+    if ss.forecast is not None:
+        sheets["Forecast"] = enrich_forecast(ss.forecast)
+    st.download_button("Unduh Semua (Excel .xlsx)", to_excel(sheets), "PRAKIRA_hasil.xlsx",
+                       type="primary", width="stretch", icon=":material/table:")
+    st.dataframe(mt, width="stretch")
+
+elif page == "Riwayat Prediksi":
+    page_header("Riwayat Prediksi", "Daftar forecast yang dijalankan pada sesi ini.")
+    if ss.history:
+        st.dataframe(pd.DataFrame(ss.history), width="stretch")
+        if st.button("Hapus riwayat", icon=":material/delete:"):
+            ss.history = []
+            st.rerun()
+    else:
+        st.info("Belum ada riwayat. Jalankan forecast di menu Prediksi (Forecast).", icon=":material/info:")
+    st.caption("Riwayat tersimpan selama sesi browser aktif dan hilang saat halaman dimuat ulang.")
+
+elif page == "Pengaturan":
+    page_header("Pengaturan", "Konfigurasi aplikasi.")
+    rows_panel("Konfigurasi Aktif", [
+        ("Nama Aplikasi", C.APP_NAME), ("Instansi", C.ORG_NAME), ("Kolom target", C.TARGET_COLUMN),
+        ("Periode musiman (s)", str(C.SEASONAL_PERIOD)), ("Testing mulai", ss.test_start),
+        ("Model aktif", mname), ("Dataset", ss.source),
+        ("Tema tampilan", "Gelap" if is_dark() else "Terang"),
+        ("Pembuat", C.AUTHOR_NAME), ("Lisensi", "MIT")], icon="layers")
+    st.write("")
+    st.toggle("Mode gelap", value=is_dark(), key="settings_dark", on_change=_theme_changed,
+              args=("settings_dark",))
+    st.caption("Pilihan tema disimpan di browser ini dan dipakai lagi saat aplikasi dibuka. "
+               "Halaman dimuat ulang sekali agar semua elemen ikut berganti.")
+    st.info("Untuk mengganti logo, nama instansi, atau warna: ubah file **config.py** dan timpa "
+            "gambar di folder **assets/** (PNG atau SVG), lalu commit & push ke GitHub.",
+            icon=":material/info:")
+    if st.button("Reset ke model Auto ARIMA terbaik", icon=":material/restart_alt:"):
+        for k in ("order", "sorder"):
+            ss.pop(k, None)
+        ss.test_start = C.TEST_START
+        st.rerun()
+
+# ------------------------------------------------------------------ footer & tema
+footer()
+
+if ss.pop("_apply_theme", None) is not None:
+    apply_theme_js(ss.want_dark)
+
+
+@st.fragment(run_every=2)
+def _theme_watch():
+    """Jika tema diganti lewat menu Streamlit (⋮ › Settings), muat ulang tampilan kustom."""
+    if (st.context.theme.type == "dark") != is_dark():
+        st.rerun(scope="app")
+
+
+_theme_watch()

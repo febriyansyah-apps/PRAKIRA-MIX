@@ -1,0 +1,101 @@
+"""Uji stasioneritas, pemilihan model, pelatihan, evaluasi, dan forecast SARIMA."""
+import itertools
+import warnings
+
+import numpy as np
+import pandas as pd
+from statsmodels.stats.diagnostic import acorr_ljungbox
+from statsmodels.tsa.statespace.sarimax import SARIMAX
+from statsmodels.tsa.stattools import acf, adfuller, pacf
+
+warnings.filterwarnings("ignore")
+
+
+def adf_test(series: pd.Series) -> dict:
+    stat, p, lags, nobs, crit, _ = adfuller(series.dropna(), autolag="AIC")
+    return {
+        "ADF Statistic": stat,
+        "p-value": p,
+        "Lag": lags,
+        "Observasi": nobs,
+        "Critical Value 1%": crit["1%"],
+        "Critical Value 5%": crit["5%"],
+        "Critical Value 10%": crit["10%"],
+        "Stasioner": p < 0.05,
+    }
+
+
+def acf_pacf(series: pd.Series, nlags: int = 36):
+    s = series.dropna()
+    nlags = min(nlags, len(s) // 2 - 1)
+    conf = 1.96 / np.sqrt(len(s))
+    return acf(s, nlags=nlags), pacf(s, nlags=nlags, method="ywm"), conf
+
+
+def split(series: pd.Series, test_start: str):
+    return series[series.index < test_start], series[series.index >= test_start]
+
+
+def fit_sarima(series: pd.Series, order, sorder):
+    model = SARIMAX(series, order=order, seasonal_order=sorder,
+                    enforce_stationarity=False, enforce_invertibility=False)
+    return model.fit(disp=False)
+
+
+def grid_search(train: pd.Series, s: int = 12, d: int = 0, D: int = 1) -> pd.DataFrame:
+    """Auto ARIMA sederhana: coba kombinasi p,q (0-2) dan P,Q (0-1), pilih AIC terkecil."""
+    rows = []
+    for p, q, P, Q in itertools.product(range(3), range(3), range(2), range(2)):
+        try:
+            res = fit_sarima(train, (p, d, q), (P, D, Q, s))
+            rows.append({"Model": f"SARIMA({p},{d},{q})({P},{D},{Q}){s}",
+                         "order": (p, d, q), "sorder": (P, D, Q, s),
+                         "AIC": res.aic, "BIC": res.bic})
+        except Exception:
+            continue
+    return pd.DataFrame(rows).sort_values("AIC").reset_index(drop=True)
+
+
+def metrics(actual: pd.Series, pred: pd.Series) -> dict:
+    a, p = np.asarray(actual, float), np.asarray(pred, float)
+    err = a - p
+    nz = a > 0
+    return {
+        "MAE": float(np.mean(np.abs(err))),
+        "RMSE": float(np.sqrt(np.mean(err ** 2))),
+        "MAPE": float(np.mean(np.abs(err[nz] / a[nz])) * 100),
+        "sMAPE": float(np.mean(2 * np.abs(err) / (np.abs(a) + np.abs(p) + 1e-9)) * 100),
+        "R2": float(1 - np.sum(err ** 2) / np.sum((a - a.mean()) ** 2)),
+    }
+
+
+def train_and_evaluate(series: pd.Series, order, sorder, test_start: str) -> dict:
+    train, test = split(series, test_start)
+    res = fit_sarima(train, order, sorder)
+    pred = res.get_forecast(steps=len(test)).predicted_mean.clip(lower=0)
+    pred.index = test.index
+    lb = acorr_ljungbox(res.resid.dropna(), lags=[12], return_df=True)
+    return {
+        "train": train, "test": test, "pred": pred, "result": res,
+        "metrics": metrics(test, pred),
+        "aic": res.aic, "bic": res.bic, "llf": res.llf,
+        "ljungbox_p": float(lb["lb_pvalue"].iloc[0]),
+        "fitted": res.fittedvalues.clip(lower=0),
+    }
+
+
+def forecast_future(series: pd.Series, order, sorder, steps: int) -> pd.DataFrame:
+    res = fit_sarima(series, order, sorder)
+    fc = res.get_forecast(steps=steps)
+    ci = fc.conf_int(alpha=0.05)
+    return pd.DataFrame({
+        "Prediksi (mm)": fc.predicted_mean.clip(lower=0),
+        "Batas Bawah 95%": ci.iloc[:, 0].clip(lower=0),
+        "Batas Atas 95%": ci.iloc[:, 1].clip(lower=0),
+    })
+
+
+def model_name(order, sorder) -> str:
+    p, d, q = order
+    P, D, Q, s = sorder
+    return f"SARIMA({p},{d},{q})({P},{D},{Q}){s}"
