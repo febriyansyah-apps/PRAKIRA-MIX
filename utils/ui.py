@@ -56,17 +56,51 @@ def sparkline(values, color: str, w: int = 240, h: int = 30) -> str:
             f'stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/></svg>')
 
 
-# Palet warna konten untuk mode terang & gelap (sidebar tetap gelap di kedua mode).
-PALETTES = {
-    False: {"bg": "#F4F6FA", "card": "#FFFFFF", "ink": "#0F172A", "ink2": "#334155", "muted": "#64748B",
-            "muted2": "#475569", "border": "#E5EAF1", "line": "#F1F5F9", "track": "#EEF2F7",
-            "ok-bg": "#ECFDF3", "ok": "#15803D", "warn-bg": "#FEF3C7", "warn": "#92400E", "hover": "#F5F8FF",
-            "shadow": "rgba(15,23,42,.04)", "shadow2": "rgba(15,23,42,.08)"},
-    True: {"bg": "#0B1220", "card": "#111A2E", "ink": "#E6EDF7", "ink2": "#CBD5E1", "muted": "#94A3B8",
-           "muted2": "#A3B1C6", "border": "#22304D", "line": "#1B2741", "track": "#1E2A44",
-           "ok-bg": "rgba(34,197,94,.14)", "ok": "#4ADE80", "warn-bg": "rgba(245,158,11,.16)", "warn": "#FBBF24",
-           "hover": "#16223A", "shadow": "rgba(0,0,0,.25)", "shadow2": "rgba(0,0,0,.45)"},
+# Palet warna per gaya brand (Cloudflare vs Fortinet) dan mode terang/gelap.
+BRAND_THEMES = {
+    "Cloudflare": {
+        "primary": "#F38020", "sidebar_bg": "#16191F", "sidebar_end": "#101217",
+        "active_tint": "rgba(243,128,32,.15)", "radius": "8px",
+        "whdr_bg_l": "transparent", "whdr_bg_d": "transparent",
+        "whdr_pad": "0 0 8px 0", "whdr_margin": "0 0 10px 0",
+        "whdr_size": "13px", "whdr_case": "none", "whdr_radius": "0",
+        "bg_l": "#F9FAFB", "bg_d": "#0F1115", "card_l": "#FFFFFF", "card_d": "#16191F",
+        "border_l": "#E5E7EB", "border_d": "#262A33",
+    },
+    "Fortinet": {
+        "primary": "#DA291C", "sidebar_bg": "#1A1D24", "sidebar_end": "#111318",
+        "active_tint": "rgba(218,41,28,.18)", "radius": "5px",
+        "whdr_bg_l": "#F3F4F6", "whdr_bg_d": "#1C2129",
+        "whdr_pad": "7px 12px", "whdr_margin": "-16px -16px 10px -16px",
+        "whdr_size": "11.5px", "whdr_case": "uppercase", "whdr_radius": "4px 4px 0 0",
+        "bg_l": "#F0F2F5", "bg_d": "#0D1117", "card_l": "#FFFFFF", "card_d": "#161B22",
+        "border_l": "#DCE1E8", "border_d": "#2B323B",
+    },
 }
+_BRAND = "Cloudflare"
+
+
+def set_brand(name: str):
+    global _BRAND
+    _BRAND = name if name in BRAND_THEMES else "Cloudflare"
+
+
+def brand() -> dict:
+    return BRAND_THEMES[_BRAND]
+
+
+def _palettes() -> dict:
+    b = brand()
+    return {
+        False: {"bg": b["bg_l"], "card": b["card_l"], "whdr": b["whdr_bg_l"], "ink": "#1D1F20", "ink2": "#36393A",
+                "muted": "#6B7280", "muted2": "#4B5563", "border": b["border_l"], "line": "#F3F4F6", "track": "#E5E7EB",
+                "ok-bg": "#ECFDF3", "ok": "#15803D", "warn-bg": "#FFF7ED", "warn": "#C2410C", "hover": "#F3F4F6",
+                "shadow": "rgba(0,0,0,.02)", "shadow2": "rgba(0,0,0,.06)"},
+        True: {"bg": b["bg_d"], "card": b["card_d"], "whdr": b["whdr_bg_d"], "ink": "#F3F4F6", "ink2": "#D1D5DB",
+               "muted": "#9CA3AF", "muted2": "#9CA3AF", "border": b["border_d"], "line": "#1F232B", "track": "#262A33",
+               "ok-bg": "rgba(34,197,94,.14)", "ok": "#4ADE80", "warn-bg": "rgba(243,128,32,.16)", "warn": "#FB923C",
+               "hover": "#1E222A", "shadow": "rgba(0,0,0,.2)", "shadow2": "rgba(0,0,0,.4)"},
+    }
 # Warna grafik yang bergantung tema (dipakai di app.py lewat theme())
 PLOT_THEME = {
     False: {"ink": "#0F172A", "text": "#475569", "grid": "#F1F5F9", "axis": "#E2E8F0", "soft": "#94A3B8",
@@ -112,105 +146,157 @@ def footer():
 
 
 def inject_css():
-    pal = PALETTES[_DARK]
+    b = brand()
+    pal = _palettes()[_DARK]
     vars_ = "".join(f"--{k}:{v};" for k, v in pal.items())
+    pri = b["primary"]
     css = f"""
 <style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
 :root {{ {vars_} }}
-.foot {{ margin-top:36px; padding:16px 4px 6px; border-top:1px solid var(--border); display:flex;
-         justify-content:space-between; gap:8px 16px; flex-wrap:wrap; font-size:12.5px; color:var(--muted); }}
+html, body, .stApp {{ font-family:'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }}
+[data-testid="stIconMaterial"], .material-symbols-rounded {{ font-family:'Material Symbols Rounded' !important; }}
+[data-testid="stAppDeployButton"] {{ display:none !important; }}
+.foot {{ margin-top:20px; padding:12px 4px 4px; border-top:1px solid var(--border); display:flex;
+         justify-content:space-between; gap:8px 16px; flex-wrap:wrap; font-size:12px; color:var(--muted); }}
 .foot b {{ color:var(--ink2); }}
-.foot a {{ color:{C.PRIMARY if not _DARK else '#60A5FA'}; text-decoration:none; }}
+.foot a {{ color:{pri if not _DARK else '#60A5FA'}; text-decoration:none; }}
 .foot a:hover {{ text-decoration:underline; }}
 section[data-testid="stSidebar"] label:has(input[role="switch"]:not(:checked)) > div:first-of-type {{
     background:#3A4A66 !important; }}
-.st-key-model_row {{ margin-top:22px; padding:8px 12px 2px; border-radius:10px;
+.st-key-model_row {{ margin:6px 0 8px; padding:8px 10px; border-radius:8px;
     background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.08); }}
-.st-key-model_row label p {{ font-size:12.5px; }}
-.st-key-theme_row {{ margin-top:14px; padding:8px 12px; border-radius:10px;
+.st-key-model_row [data-testid="stWidgetLabel"] p {{ font-size:11.5px; font-weight:600; color:#9CA3AF !important; margin-bottom:4px; }}
+.st-key-model_row div[role="radiogroup"] {{
+    display:grid !important; grid-template-columns:1fr 1fr; gap:4px 8px; width:100%;
+}}
+.st-key-model_row div[role="radiogroup"] label {{
+    margin:0 !important; padding:2px 0; width:100%; align-items:center;
+}}
+.st-key-model_row label p {{ font-size:12px; font-weight:500; }}
+.st-key-theme_row {{ margin-top:8px; padding:6px 10px; border-radius:8px;
     background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.08); }}
 .stApp {{ background:var(--bg); }}
-.block-container {{ padding-top:1.4rem; padding-bottom:2rem; max-width:1440px; }}
-header[data-testid="stHeader"] {{ background:transparent; }}
+.block-container {{ padding-top:.85rem; padding-bottom:1rem; max-width:1440px; }}
+header[data-testid="stHeader"] {{ background:transparent; height:2.2rem; }}
 
 /* Sidebar */
-section[data-testid="stSidebar"] {{ background:linear-gradient(180deg,{C.SIDEBAR_BG} 0%,#0B1A30 100%); }}
-section[data-testid="stSidebar"] * {{ color:#D6E0EE; }}
+section[data-testid="stSidebar"] {{ background:linear-gradient(180deg,{b["sidebar_bg"]} 0%,{b["sidebar_end"]} 100%);
+    border-right:1px solid rgba(255,255,255,.06); }}
+section[data-testid="stSidebar"] > div:first-child {{ padding-top:0 !important; }}
+section[data-testid="stSidebar"] [data-testid="stSidebarHeader"] {{
+    height:auto !important; min-height:0 !important; padding:.35rem .75rem 0 !important; margin-bottom:0 !important;
+}}
+section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {{ padding-top:.15rem !important; }}
+section[data-testid="stSidebar"] * {{ color:#D1D5DB; }}
 section[data-testid="stSidebar"] .stButton button {{
-    justify-content:flex-start; border:none; background:transparent; min-height:36px;
-    padding:.35rem .75rem; border-radius:8px; font-weight:500; font-size:13.5px; width:100%;
+    justify-content:flex-start; border:none; background:transparent; min-height:29px;
+    padding:.18rem .65rem; border-radius:6px; font-weight:500; font-size:12.5px; width:100%;
     transition:background .15s ease;
 }}
 section[data-testid="stSidebar"] .stButton button:hover {{ background:rgba(255,255,255,.07); }}
 section[data-testid="stSidebar"] .stButton button[kind="primary"] {{
-    background:rgba(59,130,246,.22); box-shadow:inset 3px 0 0 #60A5FA; }}
+    background:{b["active_tint"]}; box-shadow:inset 3px 0 0 {pri}; }}
 section[data-testid="stSidebar"] .stButton button[kind="primary"] * {{ color:#fff; font-weight:600; }}
-section[data-testid="stSidebar"] .stButton {{ margin-bottom:-12px; }}
+section[data-testid="stSidebar"] .stButton {{ margin-bottom:-14px; }}
 section[data-testid="stSidebar"] .stButton button > div,
-section[data-testid="stSidebar"] .stButton button > div > span {{ justify-content:flex-start !important; width:100%; gap:10px; }}
+section[data-testid="stSidebar"] .stButton button > div > span {{ justify-content:flex-start !important; width:100%; gap:9px; }}
 section[data-testid="stSidebar"] .stButton button p {{ text-align:left; }}
-.nav-group {{ font-size:10.5px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase;
-              color:#7F93B0 !important; margin:16px 0 4px 10px; }}
+.nav-group {{ font-size:10px; font-weight:700; letter-spacing:1.1px; text-transform:uppercase;
+              color:#7F93B0 !important; margin:8px 0 2px 8px; }}
+section[data-testid="stSidebar"] [data-testid="stExpander"] {{
+    background:transparent !important; border:none !important; box-shadow:none !important; margin:2px 0 -6px !important;
+}}
+section[data-testid="stSidebar"] [data-testid="stExpander"] details {{
+    border:none !important; background:transparent !important;
+}}
+section[data-testid="stSidebar"] [data-testid="stExpander"] summary {{
+    padding:4px 6px !important; border-radius:6px; min-height:28px !important;
+}}
+section[data-testid="stSidebar"] [data-testid="stExpander"] summary:hover {{
+    background:rgba(255,255,255,.05) !important;
+}}
+section[data-testid="stSidebar"] [data-testid="stExpander"] summary p {{
+    font-size:11px !important; font-weight:700 !important; letter-spacing:.8px;
+    text-transform:uppercase; color:#9CA3AF !important;
+}}
+section[data-testid="stSidebar"] [data-testid="stExpander"] [data-testid="stExpanderDetails"] {{
+    padding:2px 0 6px 6px !important;
+}}
 
-.brand {{ display:flex; align-items:center; gap:10px; padding-bottom:12px; margin-bottom:12px;
+.brand {{ display:flex; align-items:center; gap:9px; padding-bottom:8px; margin:-8px 0 6px;
           border-bottom:1px solid rgba(255,255,255,.08); }}
-.brand img {{ width:38px; height:38px; object-fit:contain; }}
-.brand .t1 {{ font-weight:700; font-size:14px; letter-spacing:.5px; color:#fff !important; }}
-.brand .t2 {{ font-size:10.5px; line-height:1.25; color:#93A5BF !important; }}
-.app {{ display:flex; align-items:center; gap:11px; margin:4px 0 6px; }}
-.app img {{ width:42px; height:42px; }}
-.app .t1 {{ font-weight:800; font-size:20px; letter-spacing:1px; color:#fff !important; }}
-.app .t2 {{ font-size:11px; line-height:1.25; color:#93A5BF !important; }}
-.dsinfo {{ background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.08); border-radius:10px;
-           padding:10px 12px; font-size:11.5px; line-height:1.75; margin-top:22px; }}
-.dsinfo b {{ font-size:12px; color:#fff !important; }}
-.dsinfo span {{ color:#93A5BF !important; display:inline-block; width:68px; }}
+.brand img {{ width:32px; height:32px; object-fit:contain; }}
+.brand .t1 {{ font-weight:700; font-size:13px; letter-spacing:.4px; color:#fff !important; line-height:1.2; }}
+.brand .t2 {{ font-size:10px; line-height:1.2; color:#93A5BF !important; }}
+.dsinfo {{ background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.08); border-radius:8px;
+           padding:7px 10px; font-size:11px; line-height:1.5; margin-top:10px; }}
+.dsinfo b {{ font-size:11.5px; color:#fff !important; }}
+.dsinfo span {{ color:#93A5BF !important; display:inline-block; width:54px; }}
 
 /* Konten */
-.ph {{ display:flex; justify-content:space-between; align-items:flex-end; gap:12px; margin-bottom:16px; flex-wrap:wrap; }}
-.page-title {{ font-size:26px !important; line-height:1.2; font-weight:800; color:var(--ink); margin:0; letter-spacing:-.3px; }}
-.page-sub {{ color:var(--muted); margin:3px 0 0; font-size:14px; }}
+.ph {{ display:flex; justify-content:space-between; align-items:flex-end; gap:12px; margin-bottom:10px; flex-wrap:wrap; }}
+.page-title {{ font-size:24px !important; line-height:1.15; font-weight:800; color:var(--ink); margin:0; letter-spacing:-.3px; }}
+.page-sub {{ color:var(--muted); margin:2px 0 0; font-size:13px; }}
 .chip {{ display:inline-flex; align-items:center; gap:6px; background:var(--card); border:1px solid var(--border);
-         border-radius:999px; padding:5px 12px; font-size:12.5px; color:var(--ink2); font-weight:500; }}
+         border-radius:999px; padding:4px 11px; font-size:12px; color:var(--ink2); font-weight:500; }}
 .chip .dot {{ width:8px; height:8px; border-radius:50%; background:#22C55E; }}
-.card {{ background:var(--card); border-radius:14px; padding:16px 18px; box-shadow:0 1px 2px var(--shadow);
+.card {{ background:var(--card); border-radius:{b["radius"]}; padding:12px 15px; box-shadow:0 1px 2px var(--shadow);
          border:1px solid var(--border); height:100%; }}
-.kpi {{ display:flex; flex-direction:column; gap:10px; min-height:142px; transition:box-shadow .15s, transform .15s; }}
-.kpi:hover {{ box-shadow:0 8px 24px var(--shadow2); transform:translateY(-1px); }}
-.kpi .top {{ display:flex; align-items:center; gap:10px; }}
-.kpi .ic {{ width:36px; height:36px; border-radius:10px; display:flex; align-items:center; justify-content:center; flex-shrink:0; }}
-.kpi .lb {{ font-size:12.5px; color:var(--muted); font-weight:500; }}
-.kpi .bot {{ display:flex; flex-direction:column; gap:6px; }}
-.kpi .val {{ font-size:22px; font-weight:800; color:var(--ink); line-height:1.15; letter-spacing:-.3px; white-space:nowrap; }}
-.kpi .sub {{ font-size:11.5px; color:var(--muted); margin-top:3px; }}
-.kpi .spark {{ width:100%; height:30px; display:block; }}
+.whdr {{ display:flex; align-items:center; justify-content:space-between; background:var(--whdr);
+         margin:{b["whdr_margin"]}; padding:{b["whdr_pad"]}; border-bottom:1px solid var(--line);
+         border-radius:{b["whdr_radius"]}; font-size:{b["whdr_size"]}; font-weight:700;
+         letter-spacing:.2px; text-transform:{b["whdr_case"]}; color:var(--ink); }}
+.whdr .wdot {{ width:7px; height:7px; border-radius:50%; display:inline-block; margin-right:7px; }}
+.whdr .wmeta {{ font-size:11.5px; font-weight:500; text-transform:none; letter-spacing:0; color:var(--muted); }}
+.kpi {{ display:flex; flex-direction:column; gap:5px; min-height:106px; transition:border-color .15s; }}
+.kpi:hover {{ border-color:{pri}88; }}
+.kpi .top {{ display:flex; align-items:center; gap:8px; }}
+.kpi .ic {{ width:30px; height:30px; border-radius:8px; display:flex; align-items:center; justify-content:center; flex-shrink:0; }}
+.kpi .lb {{ font-size:12px; color:var(--muted); font-weight:500; }}
+.kpi .bot {{ display:flex; flex-direction:column; gap:3px; }}
+.kpi .val {{ font-size:20px; font-weight:800; color:var(--ink); line-height:1.15; letter-spacing:-.3px; white-space:nowrap; font-variant-numeric:tabular-nums; }}
+.kpi .sub {{ font-size:11px; color:var(--muted); margin-top:1px; }}
+.kpi .spark {{ width:100%; height:22px; display:block; }}
 .tag {{ display:inline-block; border-radius:6px; padding:1px 7px; font-size:11px; font-weight:600; }}
 .panel-title {{ display:flex; align-items:center; gap:8px; font-weight:700; font-size:14.5px; color:var(--ink); margin-bottom:8px; }}
-.row {{ display:flex; justify-content:space-between; padding:7px 0; font-size:13px;
+.row {{ display:flex; justify-content:space-between; padding:6px 0; font-size:12.5px;
         border-bottom:1px solid var(--line); color:var(--muted2); }}
 .row:last-of-type {{ border-bottom:none; }}
-.row b {{ color:var(--ink); font-weight:600; }}
+.row b {{ color:var(--ink); font-weight:600; font-variant-numeric:tabular-nums; }}
 .badge {{ display:flex; align-items:center; gap:6px; background:var(--ok-bg); color:var(--ok); border-radius:8px;
           padding:7px 10px; font-size:12.5px; margin-top:10px; font-weight:500; }}
 .badge.warn {{ background:var(--warn-bg); color:var(--warn); }}
-.fc-row {{ display:flex; align-items:center; justify-content:space-between; padding:8px 0; border-bottom:1px solid var(--line); font-size:13px; }}
+.fc-row {{ display:flex; align-items:center; justify-content:space-between; padding:7px 0; border-bottom:1px solid var(--line); font-size:12.5px; }}
 .fc-row:last-child {{ border-bottom:none; }}
-.fc-row .m {{ color:var(--ink2); font-weight:600; width:72px; }}
-.fc-row .v {{ color:var(--ink); font-weight:700; }}
-.bar {{ height:6px; border-radius:6px; background:var(--track); overflow:hidden; margin-top:4px; }}
+.fc-row .m {{ color:var(--ink2); font-weight:600; width:68px; }}
+.fc-row .v {{ color:var(--ink); font-weight:700; font-variant-numeric:tabular-nums; }}
+.bar {{ height:3px; border-radius:3px; background:var(--track); overflow:hidden; margin-top:4px; }}
 .bar > div {{ height:100%; border-radius:6px; }}
-div[data-testid="stVerticalBlockBorderWrapper"] {{ background:var(--card); border-radius:14px; border-color:var(--border) !important; }}
+div[data-testid="stVerticalBlockBorderWrapper"] {{ background:var(--card); border-radius:{b["radius"]}; border-color:var(--border) !important; }}
 [data-testid="stMetric"] {{ background:var(--card); }}
 [data-testid="stMetricValue"], [data-testid="stMetricValue"] * {{ font-size:24px !important; font-weight:700;
     white-space:nowrap; overflow:visible !important; text-overflow:clip !important; }}
 [data-testid="stMetricLabel"] p {{ font-size:13px; color:var(--muted); }}
-.stTabs [data-baseweb="tab-list"] {{ gap:4px; }}
-.stTabs [data-baseweb="tab"] {{ font-weight:600; font-size:13px; }}
+.stTabs [data-baseweb="tab-list"] {{ gap:4px; background:var(--bg); padding:4px; border-radius:10px;
+    border:1px solid var(--border); margin-bottom:6px; }}
+.stTabs [data-baseweb="tab"] {{ font-weight:600; font-size:12.5px; padding:5px 12px; border-radius:7px;
+    color:var(--muted); border:none !important; background:transparent; transition:all .15s ease; }}
+.stTabs [data-baseweb="tab"][aria-selected="true"] {{ background:var(--card); color:var(--ink) !important;
+    box-shadow:0 1px 3px var(--shadow); }}
+.stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"] {{ display:none !important; }}
 [class*="st-key-qa_wrap"] .stButton button {{ background:var(--card); border:1px solid var(--border); color:var(--ink);
     font-weight:600; min-height:46px; border-radius:10px; transition:all .15s; padding:.3rem .5rem; }}
 [class*="st-key-qa_wrap"] .stButton button * {{ white-space:nowrap; font-size:13px; }}
 [class*="st-key-qa_wrap"] .stButton button:hover {{ border-color:{C.PRIMARY}; color:{C.PRIMARY};
     background:var(--hover); transform:translateY(-1px); }}
+[class*="st-key-wf_step"] .stButton button {{ background:var(--card); border:1px solid var(--border); color:var(--ink);
+    font-weight:600; min-height:40px; border-radius:10px; transition:all .15s; padding:.25rem .6rem;
+    justify-content:flex-start; text-align:left; }}
+[class*="st-key-wf_step"] .stButton button * {{ white-space:nowrap; font-size:12.5px; }}
+[class*="st-key-wf_step"] .stButton button:hover {{ border-color:{C.PRIMARY}; color:{C.PRIMARY};
+    background:var(--hover); transform:translateY(-1px); }}
+.wf-hint {{ font-size:11px; color:var(--muted); margin:-6px 0 6px 2px; }}
 /* ---------- Responsif: tablet (kolom jadi 2 per baris) ---------- */
 @media (max-width: 1100px) {{
   [data-testid="stHorizontalBlock"] {{ flex-wrap:wrap !important; row-gap:12px; }}
@@ -249,6 +335,12 @@ def page_header(title: str, subtitle: str, chip: str = ""):
                 f'<div class="page-sub">{subtitle}</div></div>{c}</div>', unsafe_allow_html=True)
 
 
+def widget_header(title: str, meta: str = "", dot_color: str = "#22C55E"):
+    m = f'<span class="wmeta">{meta}</span>' if meta else ""
+    st.markdown(f'<div class="whdr"><span><span class="wdot" style="background:{dot_color}"></span>'
+                f'{title}</span>{m}</div>', unsafe_allow_html=True)
+
+
 def kpi_card(icon: str, color: str, label: str, value: str, sub: str = "",
              spark=None, tag: tuple[str, str] | None = None):
     sp = sparkline(spark, color) if spark is not None else ""
@@ -280,7 +372,7 @@ PLOT_CONFIG = {"displaylogo": False,
 
 def style_fig(fig, title: str = "", height: int = 330, unified: bool = True):
     t = theme()
-    card = PALETTES[_DARK]["card"]
+    card = _palettes()[_DARK]["card"]
     fig.update_layout(
         title=dict(text=title, font=dict(size=14, color=t["ink"])),
         height=height, margin=dict(l=8, r=8, t=44 if title else 8, b=8),

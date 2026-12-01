@@ -1,5 +1,5 @@
 """
-PRAKIRA - Dashboard Prediksi Curah Hujan (SARIMA · SARIMAX · LSTM)
+PRAKIRA - Dashboard Prediksi Curah Hujan (SARIMA · SARIMAX · LSTM · GRU)
 Jalankan:  streamlit run app.py
 """
 from datetime import datetime
@@ -15,36 +15,39 @@ from plotly.subplots import make_subplots
 from statsmodels.tsa.seasonal import seasonal_decompose
 
 import config as C
+from utils import gru as G
 from utils import lstm as L
 from utils import model as M
+from utils import rnn as R
 from utils.data import preprocess, read_file
 from utils.ui import (PLOT_CONFIG, apply_theme_js, footer, img_b64, inject_css, is_dark, kpi_card,
-                      page_header, rows_panel, set_theme, theme,
-                      style_fig, svg_icon)
+                      page_header, rows_panel, set_brand, set_theme, theme,
+                      style_fig, svg_icon, widget_header)
 
 st.set_page_config(page_title=f"{C.APP_NAME} · {C.APP_TAGLINE}", page_icon=":material/rainy:",
                    layout="wide")
-# Tema mengikuti pilihan pengguna (Terang/Gelap) yang tersimpan di browser.
+# Tema & gaya brand mengikuti pilihan pengguna.
 set_theme(st.context.theme.type == "dark")
+set_brand(st.session_state.get("dash_cfg", {}).get("brand", "Cloudflare"))
 T = theme()
 inject_css()
 
-# Menu dikelompokkan per tahap alur kerja (semua menu asli dipertahankan)
+# Menu dikelompokkan ringkas (4 grup) agar muat di sidebar tanpa scroll
 MENU_GROUPS = [
     ("Ringkasan", [("Dashboard", ":material/space_dashboard:")]),
-    ("Data", [("Upload Data", ":material/upload_file:"),
-              ("Praproses Data", ":material/cleaning_services:")]),
-    ("Analisis", [("Analisis Time Series", ":material/timeline:"),
-                  ("Uji Stasioneritas (ADF)", ":material/query_stats:"),
-                  ("Identifikasi Model", ":material/manage_search:")]),
-    ("Pemodelan", [("Pelatihan Model", ":material/model_training:"),
+    ("Data & Analisis", [("Upload Data", ":material/upload_file:"),
+                         ("Praproses Data", ":material/cleaning_services:"),
+                         ("Analisis Time Series", ":material/timeline:"),
+                         ("Uji Stasioneritas (ADF)", ":material/query_stats:")]),
+    ("Pemodelan", [("Identifikasi Model", ":material/manage_search:"),
+                   ("Pelatihan Model", ":material/model_training:"),
                    ("Evaluasi Model", ":material/fact_check:"),
                    ("Perbandingan Model", ":material/compare:"),
                    ("Prediksi (Forecast)", ":material/online_prediction:")]),
-    ("Hasil", [("Visualisasi", ":material/insights:"),
-               ("Simpan & Ekspor", ":material/file_download:"),
-               ("Riwayat Prediksi", ":material/history:")]),
-    ("Sistem", [("Pengaturan", ":material/settings:")]),
+    ("Laporan & Sistem", [("Visualisasi", ":material/insights:"),
+                          ("Simpan & Ekspor", ":material/file_download:"),
+                          ("Riwayat Prediksi", ":material/history:"),
+                          ("Pengaturan", ":material/settings:")]),
 ]
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
 SOFT = T["soft"]
@@ -79,6 +82,10 @@ def init_state():
     ss.setdefault("exog", list(C.EXOG_DEFAULT))
     ss.setdefault("exog_test", C.EXOG_TEST_MODE)
     ss.setdefault("lstm", dict(C.LSTM_DEFAULT))
+    ss.setdefault("gru", dict(C.GRU_DEFAULT))
+    ss.setdefault("dash_cfg", dict(brand="Cloudflare", show_wf=True, show_kpi=True, show_warn=True,
+                                   show_diag=True, chart_pos="Kiri", kpi_pos="Atas",
+                                   ratio="68 : 32", chart_h=275))
     if "raw" not in ss:
         p = Path(C.DEFAULT_DATA_PATH)
         ss.raw = pd.read_csv(p)
@@ -110,19 +117,19 @@ def cached_forecast(series: pd.Series, order, sorder, steps: int, exog: pd.DataF
     return M.forecast_future(series, order, sorder, steps, exog=exog)
 
 
-@st.cache_resource(show_spinner="Melatih model LSTM (ensemble, ±20 detik)...")
-def cached_train_lstm(series: pd.Series, test_start, params: tuple):
-    return L.train_and_evaluate(series, test_start, L.LSTMParams(**dict(params)))
+@st.cache_resource(show_spinner="Melatih model RNN (ensemble, ±20 detik)...")
+def cached_train_rnn(kind: str, series: pd.Series, test_start, params: tuple):
+    return R.train_and_evaluate(kind, series, test_start, R.RNNParams(**dict(params)))
 
 
-@st.cache_resource(show_spinner="Melatih LSTM pada seluruh data...")
-def cached_lstm_full(series: pd.Series, params: tuple):
-    return L.fit(series, L.LSTMParams(**dict(params)))
+@st.cache_resource(show_spinner="Melatih model RNN pada seluruh data...")
+def cached_rnn_full(kind: str, series: pd.Series, params: tuple):
+    return R.fit(kind, series, R.RNNParams(**dict(params)))
 
 
-@st.cache_data(show_spinner="Menghitung prakiraan LSTM (Monte Carlo)...")
-def cached_forecast_lstm(series: pd.Series, params: tuple, steps: int):
-    return L.forecast_future(series, steps, ensemble=cached_lstm_full(series, params))
+@st.cache_data(show_spinner="Menghitung prakiraan RNN (Monte Carlo)...")
+def cached_forecast_rnn(kind: str, series: pd.Series, params: tuple, steps: int):
+    return R.forecast_future(kind, series, steps, ensemble=cached_rnn_full(kind, series, params))
 
 
 def goto(page):
@@ -159,13 +166,16 @@ AVAILABLE = [m for m in C.MODELS if m != "SARIMAX" or exog_cols]
 if ss.active_model not in AVAILABLE:
     ss.active_model = "SARIMA"
 lstm_key = tuple(sorted(ss.lstm.items()))
+gru_key = tuple(sorted(ss.gru.items()))
 
 
 def get_result(kind: str) -> dict:
     if kind == "SARIMAX":
         return cached_train_x(series, exog_df, ss.order, ss.sorder, ss.test_start, ss.exog_test)
     if kind == "LSTM":
-        return cached_train_lstm(series, ss.test_start, lstm_key)
+        return cached_train_rnn("LSTM", series, ss.test_start, lstm_key)
+    if kind == "GRU":
+        return cached_train_rnn("GRU", series, ss.test_start, gru_key)
     return cached_train(series, ss.order, ss.sorder, ss.test_start)
 
 
@@ -174,12 +184,16 @@ def name_of(kind: str) -> str:
         return M.model_name(ss.order, ss.sorder, exog_cols)
     if kind == "LSTM":
         return L.LSTMParams(**ss.lstm).label()
+    if kind == "GRU":
+        return G.GRUParams(**ss.gru).label()
     return M.model_name(ss.order, ss.sorder)
 
 
 def forecast_of(kind: str, steps: int) -> pd.DataFrame:
     if kind == "LSTM":
-        return cached_forecast_lstm(series, lstm_key, steps)
+        return cached_forecast_rnn("LSTM", series, lstm_key, steps)
+    if kind == "GRU":
+        return cached_forecast_rnn("GRU", series, gru_key, steps)
     return cached_forecast(series, ss.order, ss.sorder, steps, exog_df if kind == "SARIMAX" else None)
 
 
@@ -219,26 +233,28 @@ def enrich_forecast(fc: pd.DataFrame) -> pd.DataFrame:
 with st.sidebar:
     st.markdown(f"""
 <div class="brand"><img src="{img_b64(C.ORG_LOGO_PATH)}">
-  <div><div class="t1">{C.ORG_NAME}</div><div class="t2">{C.ORG_SUBTITLE}</div></div></div>
-<div class="app"><img src="{img_b64(C.APP_LOGO_PATH)}">
-  <div><div class="t1">{C.APP_NAME}</div><div class="t2">{C.APP_TAGLINE}</div></div></div>
+  <div><div class="t1">{C.APP_NAME} · {C.ORG_NAME}</div>
+  <div class="t2">{C.ORG_SUBTITLE}</div></div></div>
 """, unsafe_allow_html=True)
-    for group, items in MENU_GROUPS:
-        st.markdown(f'<div class="nav-group">{group}</div>', unsafe_allow_html=True)
-        for name, icon in items:
-            st.button(name, icon=icon, key=f"nav_{name}", on_click=goto, args=(name,),
-                      type="primary" if ss.page == name else "secondary", width="stretch")
     with st.container(key="model_row"):
         ss.sb_model = ss.active_model
         st.radio(":material/model_training: Model aktif", AVAILABLE, key="sb_model", horizontal=True,
                  on_change=_model_changed,
                  help="Model yang dipakai di Dashboard, Evaluasi, Prediksi, dan Ekspor.")
+    for group, items in MENU_GROUPS:
+        if group == "Ringkasan":
+            for name, icon in items:
+                st.button(name, icon=icon, key=f"nav_{name}", on_click=goto, args=(name,),
+                          type="primary" if ss.page == name else "secondary", width="stretch")
+        else:
+            is_open = any(n == ss.page for n, _ in items)
+            with st.expander(group, expanded=is_open):
+                for name, icon in items:
+                    st.button(name, icon=icon, key=f"nav_{name}", on_click=goto, args=(name,),
+                              type="primary" if ss.page == name else "secondary", width="stretch")
     st.markdown(f"""
-<div class="dsinfo"><b>Informasi Dataset</b><br>
-<span>Dataset</span>{ss.source}<br>
-<span>Periode</span>{ym(p0)} – {ym(p1)}<br>
-<span>Observasi</span>{len(series)} bulan<br>
-<span>Sumber</span>{C.DATASET_SOURCE}</div>""", unsafe_allow_html=True)
+<div class="dsinfo"><b>{ss.source}</b><br>
+<span>Periode</span>{ym(p0)} – {ym(p1)} ({len(series)} bln)</div>""", unsafe_allow_html=True)
     with st.container(key="theme_row"):
         st.toggle(":material/dark_mode: Mode gelap", value=is_dark(), key="sb_dark",
                   on_change=_theme_changed, args=("sb_dark",))
@@ -338,50 +354,141 @@ page = ss.page
 
 # ================================================================== PAGES
 if page == "Dashboard":
-    page_header("Dashboard", "Ringkasan interaktif curah hujan, performa model, dan prakiraan ke depan.",
-                chip=f"Model aktif · {mname}")
+    dc = ss.dash_cfg
+    hdr_l, hdr_m, hdr_r = st.columns([3.6, 0.9, 0.9])
+    with hdr_l:
+        page_header("Dashboard", "Ringkasan curah hujan, performa model, dan prakiraan ke depan.",
+                    chip=f"Model aktif · {mname}")
+    with hdr_m:
+        st.write("")
+        with st.popover("Layout", icon=":material/tune:", width="stretch"):
+            st.caption("Atur gaya, posisi, ukuran, dan visibilitas widget Dashboard.")
+            cur_brand = dc.get("brand", "Cloudflare")
+            new_brand = st.radio("Gaya Tampilan", ["Cloudflare", "Fortinet"],
+                                 index=["Cloudflare", "Fortinet"].index(cur_brand),
+                                 horizontal=True, key="cfg_brand")
+            if new_brand != cur_brand:
+                dc["brand"] = new_brand
+                st.rerun()
+            c_tog = st.columns(2)
+            dc["show_wf"] = c_tog[0].checkbox("Alur Kerja", value=dc["show_wf"], key="cfg_wf")
+            dc["show_kpi"] = c_tog[1].checkbox("Kartu KPI", value=dc["show_kpi"], key="cfg_kpi")
+            dc["show_warn"] = c_tog[0].checkbox("Peringatan Dini", value=dc["show_warn"], key="cfg_warn")
+            dc["show_diag"] = c_tog[1].checkbox("Diagnostik", value=dc["show_diag"], key="cfg_diag")
+            c_pos = st.columns(2)
+            dc["chart_pos"] = c_pos[0].radio("Posisi Grafik", ["Kiri", "Kanan"],
+                                             index=["Kiri", "Kanan"].index(dc["chart_pos"]),
+                                             horizontal=True, key="cfg_cpos")
+            dc["kpi_pos"] = c_pos[1].radio("Posisi KPI", ["Atas", "Bawah"],
+                                           index=["Atas", "Bawah"].index(dc["kpi_pos"]),
+                                           horizontal=True, key="cfg_kpos")
+            ratios = {"75 : 25": 3.0, "68 : 32": 2.15, "58 : 42": 1.4, "50 : 50": 1.0}
+            dc["ratio"] = st.select_slider("Proporsi Grafik : Panel", options=list(ratios.keys()),
+                                           value=dc["ratio"], key="cfg_ratio")
+            dc["chart_h"] = st.slider("Tinggi Grafik (px)", 220, 420, int(dc["chart_h"]), step=15,
+                                      key="cfg_ch")
+            if st.button("Reset Layout", icon=":material/restart_alt:", width="stretch"):
+                ss.dash_cfg = dict(brand="Cloudflare", show_wf=True, show_kpi=True, show_warn=True,
+                                   show_diag=True, chart_pos="Kiri", kpi_pos="Atas",
+                                   ratio="68 : 32", chart_h=275)
+                st.rerun()
+    with hdr_r:
+        st.write("")
+        with st.popover("Panduan", icon=":material/help:", width="stretch"):
+            st.markdown("""
+**Alur Kerja PRAKIRA (mulai dari langkah 1 → 5):**
+1. **Upload & Praproses** — Unggah data CSV/XLSX (atau pakai data bawaan *ERA5 Danau Batur*) lalu cek kelengkapan data bulanan.
+2. **Eksplorasi & Uji ADF** — Lihat tren, pola musiman, dan uji stasioneritas sebelum menentukan orde SARIMA.
+3. **Pelatihan Model** — Atur parameter **SARIMA**, **SARIMAX** (dengan variabel cuaca), **LSTM**, atau **GRU** lalu klik *Train*.
+4. **Evaluasi & Perbandingan** — Bandingkan **RMSE, MAE, sMAPE, R²** semua model pada data uji yang sama.
+5. **Forecast & Ekspor** — Buat prakiraan 1–36 bulan ke depan beserta peringatan dini BMKG, lalu unduh Excel/CSV.
 
-    # ---- Filter global dashboard
+**Tips membaca metrik:**
+- **RMSE / MAE**: semakin kecil semakin akurat (satuan mm).
+- **sMAPE**: persentase error simetris (aman untuk bulan kering).
+- **Model aktif** dapat diganti kapan saja di sidebar kiri.
+""")
+
+    # ---- Panduan Alur Kerja (5 langkah)
+    if dc["show_wf"]:
+        wf_steps = [
+            ("1. Data", ":material/upload_file:", "Upload Data", f"{len(series)} bln siap"),
+            ("2. Eksplorasi", ":material/timeline:", "Analisis Time Series", "Tren & Uji ADF"),
+            ("3. Latih Model", ":material/model_training:", "Pelatihan Model", "SARIMA/X · LSTM · GRU"),
+            ("4. Bandingkan", ":material/compare:", "Perbandingan Model", f"sMAPE {fmt(met['sMAPE'], 1)}%"),
+            ("5. Forecast", ":material/online_prediction:", "Prediksi (Forecast)", "Prakiraan & Ekspor"),
+        ]
+        wf_cols = st.columns(len(wf_steps))
+        for i, (col, (lbl, ic, target, hint)) in enumerate(zip(wf_cols, wf_steps)):
+            with col.container(key=f"wf_step_{i}"):
+                st.button(lbl, icon=ic, on_click=goto, args=(target,), width="stretch", key=f"wf_{i}")
+                st.markdown(f'<div class="wf-hint">{hint}</div>', unsafe_allow_html=True)
+
+    # ---- Filter & data
     years = sorted(int(y) for y in series.index.year.unique())
-    with st.container(border=True):
-        f = st.columns([2, 2.6, 1.2])
+    yr0, yr1 = ss.get("dash_years", (years[0], years[-1]))
+    horizon = ss.get("dash_h", 12)
+    sub = series[(series.index.year >= yr0) & (series.index.year <= yr1)]
+    annual = sub.groupby(sub.index.year).sum()
+    fc = enrich_forecast(forecast_of(ss.active_model, horizon))
+
+    def _render_kpi():
+        c = st.columns(4)
+        with c[0]:
+            kpi_card("rain", C.ACTUAL_COLOR, "Total Curah Hujan", f"{fmt(sub.sum(), 0)} mm",
+                     f"{len(sub)} bln · {yr0}–{yr1}", spark=annual.values)
+        with c[1]:
+            wet = sub.idxmax()
+            kpi_card("droplet", C.ACTUAL_COLOR, "Rata-rata Bulanan", f"{fmt(sub.mean(), 1)} mm",
+                     f"Normal {fmt(clim.mean(), 0)} mm · Puncak {ym(wet)}", spark=sub.values[-36:])
+        with c[2]:
+            q, qc = model_quality(met["sMAPE"])
+            kpi_card("target", "#64748B" if met["sMAPE"] < 50 else "#DC2626",
+                     "Akurasi Model (sMAPE)", f"{fmt(met['sMAPE'])} %",
+                     f"RMSE {fmt(met['RMSE'], 1)} mm · R² {fmt(met['R2'], 3)}", tag=(q, qc),
+                     spark=(res["test"] - res["pred"]).abs().values)
+        with c[3]:
+            nxt = fc.iloc[0]
+            w0 = nxt["Peringatan Dini"]
+            is_warn0 = w0 != "Aman"
+            w0_color = "#DC2626" if "lebat" in w0 else "#D97706" if "kering" in w0 else "#64748B"
+            kpi_card("trend", w0_color if is_warn0 else C.ACTUAL_COLOR,
+                     f"Prakiraan {ym(fc.index[0])}",
+                     f"{fmt(nxt['Prediksi (mm)'], 0)} mm",
+                     f"Normal {fmt(nxt['Normal (mm)'], 0)} mm ({fmt(nxt['% Normal'], 0)}%) ·",
+                     tag=(w0 if is_warn0 else kategori(nxt["Prediksi (mm)"])[0], w0_color),
+                     spark=fc["Prediksi (mm)"].values)
+
+    if dc["show_kpi"] and dc["kpi_pos"] == "Atas":
+        _render_kpi()
+
+    # ---- Area utama: Cloudflare Technical / Analytics Grid (dinamis posisi & ukuran)
+    has_side = dc["show_warn"] or dc["show_diag"]
+    ch = int(dc["chart_h"])
+    w_ratio = {"75 : 25": 3.0, "68 : 32": 2.15, "58 : 42": 1.4, "50 : 50": 1.0}[dc["ratio"]]
+    if not has_side:
+        left, right = st.container(), None
+    elif dc["chart_pos"] == "Kiri":
+        left, right = st.columns([w_ratio, 1])
+    else:
+        right, left = st.columns([1, w_ratio])
+    with left, st.container(border=True):
+        widget_header("Analitik & Prakiraan Curah Hujan", f"{yr0}–{yr1} · Horizon {horizon} bln", C.PRIMARY)
+        f = st.columns([1.8, 2.5, 1.1])
         yr0, yr1 = f[0].select_slider("Rentang tahun", options=years, value=(years[0], years[-1]),
                                       key="dash_years")
         overlays = f[1].pills("Lapisan grafik", ["Rata-rata 12 bln", "Fitted model", "Prakiraan"],
                               selection_mode="multi", default=["Rata-rata 12 bln", "Prakiraan"],
                               key="dash_overlay")
-        horizon = f[2].select_slider("Horizon prakiraan", options=[3, 6, 12, 18, 24], value=12,
+        horizon = f[2].select_slider("Horizon", options=[3, 6, 12, 18, 24], value=12,
                                      format_func=lambda v: f"{v} bln", key="dash_h")
-    sub = series[(series.index.year >= yr0) & (series.index.year <= yr1)]
-    annual = sub.groupby(sub.index.year).sum()
-    fc = enrich_forecast(forecast_of(ss.active_model, horizon))
 
-    # ---- KPI
-    c = st.columns(4)
-    with c[0]:
-        kpi_card("rain", "#2563EB", "Total Curah Hujan", f"{fmt(sub.sum(), 0)} mm",
-                 f"{len(sub)} bulan · {yr0}–{yr1}", spark=annual.values)
-    with c[1]:
-        wet, dry = sub.idxmax(), sub.idxmin()
-        kpi_card("droplet", "#0891B2", "Rata-rata Bulanan", f"{fmt(sub.mean(), 1)} mm",
-                 f"Puncak {ym(wet)} ({fmt(sub.max(), 0)} mm)", spark=sub.values[-36:])
-    with c[2]:
-        q, qc = model_quality(met["sMAPE"])
-        kpi_card("target", "#7C3AED", "Akurasi Model (sMAPE)", f"{fmt(met['sMAPE'])} %",
-                 f"MAPE {fmt(met['MAPE'], 1)} % · R² {fmt(met['R2'], 3)}", tag=(q, qc),
-                 spark=(res["test"] - res["pred"]).abs().values)
-    with c[3]:
-        nxt = fc.iloc[0]
-        cat, cc = kategori(nxt["Prediksi (mm)"])
-        kpi_card("trend", C.PRED_COLOR, f"Prakiraan {ym(fc.index[0])}",
-                 f"{fmt(nxt['Prediksi (mm)'], 0)} mm", f"{nxt['Sifat Hujan']} ·",
-                 tag=(cat, cc), spark=fc["Prediksi (mm)"].values)
-
-    st.write("")
-    left, right = st.columns([2.25, 1])
-    with left, st.container(border=True):
-        t1, t2, t3 = st.tabs([":material/show_chart: Tren", ":material/compare_arrows: Aktual vs Prediksi",
-                              ":material/calendar_month: Pola Musiman"])
+        t1, t2, t3, t4 = st.tabs([
+            ":material/show_chart: Tren & Prakiraan",
+            ":material/compare_arrows: Aktual vs Prediksi",
+            ":material/calendar_month: Pola Musiman",
+            ":material/bar_chart: Rincian Tahunan",
+        ])
         with t1:
             fig = go.Figure()
             fig.add_scatter(x=sub.index, y=sub, name="Aktual", line=dict(color=C.ACTUAL_COLOR, width=1.8),
@@ -406,7 +513,7 @@ if page == "Dashboard":
                                 hovertemplate="%{y:.1f} mm")
             fig.update_xaxes(rangeselector=RANGE_BTNS)
             fig.update_yaxes(title="mm / bulan")
-            show(style_fig(fig, "", 360))
+            show(style_fig(fig, "", ch))
         with t2:
             fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[.7, .3],
                                 vertical_spacing=.06)
@@ -421,7 +528,7 @@ if page == "Dashboard":
                         marker_color=np.where(err >= 0, "#60A5FA", "#FDBA74"))
             fig.update_yaxes(title_text="mm", row=1, col=1)
             fig.update_yaxes(title_text="Error", row=2, col=1)
-            show(style_fig(fig, "", 360))
+            show(style_fig(fig, "", ch))
         with t3:
             sel_year = st.segmented_control("Bandingkan tahun", years[::-1][:6], default=years[-1],
                                             key="dash_season_year") or years[-1]
@@ -438,116 +545,91 @@ if page == "Dashboard":
                             mode="lines+markers", line=dict(color=C.PRED_COLOR, width=2.4),
                             hovertemplate="%{y:.1f} mm")
             fig.update_yaxes(title="mm / bulan")
-            show(style_fig(fig, "", 318))
+            show(style_fig(fig, "", max(200, ch - 37)))
+        with t4:
+            dc1, dc2 = st.columns([1, 1.3])
+            with dc1:
+                all_annual = series.groupby(series.index.year).sum()
+                fig = go.Figure(go.Bar(
+                    x=[str(y) for y in all_annual.index], y=all_annual.values,
+                    marker_color=[C.ACTUAL_COLOR if yr0 <= y <= yr1 else T["faint"] for y in all_annual.index],
+                    hovertemplate="%{x}: %{y:,.0f} mm<extra></extra>"))
+                fig.add_hline(y=all_annual.mean(), line_dash="dot", line_color=T["ink"], opacity=.5)
+                fig.update_layout(clickmode="event+select")
+                ev = show(style_fig(fig, "Total Tahunan (klik batang)", ch + 20, unified=False),
+                          on_select="rerun", selection_mode="points", key="dash_annual")
+            pts = (ev or {}).get("selection", {}).get("points", []) if ev else []
+            pick = int(pts[0]["x"]) if pts else years[-1]
+            with dc2:
+                yv = series[series.index.year == pick]
+                anom = yv.values - clim.reindex(yv.index.month).values
+                fig = make_subplots(specs=[[{"secondary_y": True}]])
+                fig.add_bar(x=[MONTHS[m - 1] for m in yv.index.month], y=yv.values, name=str(pick),
+                            marker_color=[kategori(v)[1] for v in yv.values], hovertemplate="%{y:.1f} mm")
+                fig.add_scatter(x=MONTHS, y=clim.values, name="Normal", mode="lines+markers",
+                                line=dict(color=T["ink"], width=1.6, dash="dot"), marker=dict(size=4),
+                                hovertemplate="%{y:.1f} mm")
+                fig.add_scatter(x=[MONTHS[m - 1] for m in yv.index.month], y=anom, name="Anomali",
+                                mode="markers", marker=dict(color=C.PRED_COLOR, size=7, symbol="diamond"),
+                                hovertemplate="%{y:+.1f} mm", secondary_y=True)
+                fig.update_yaxes(title_text="mm", secondary_y=False)
+                fig.update_yaxes(title_text="Anomali", secondary_y=True, showgrid=False)
+                style_fig(fig, f"Bulanan {pick} (warna = BMKG)", ch + 20)
+                fig.update_layout(legend=dict(orientation="h", y=-0.22, yanchor="top", x=0, xanchor="left"),
+                                  margin=dict(b=55), height=ch + 20)
+                show(fig)
 
-    with right, st.container(border=True):
-        warn_n = int((fc["Peringatan Dini"] != "Aman").sum())
-        st.markdown(f'<div class="panel-title">{svg_icon("alert", 17, C.PRED_COLOR)}'
-                    f'Prakiraan & Peringatan Dini</div>'
-                    f'<div style="font-size:12px;color:var(--muted);margin:-4px 0 8px">'
-                    f'{horizon} bulan ke depan · {warn_n} bulan perlu diwaspadai</div>',
-                    unsafe_allow_html=True)
-        mx = max(fc["Batas Atas 95%"].max(), 1)
-        rows = []
-        for idx, r in fc.head(6).iterrows():
-            cat, cc = kategori(r["Prediksi (mm)"])
-            w = r["Peringatan Dini"]
-            wc = "#DC2626" if "lebat" in w else "#B45309" if "kering" in w else "#15803D"
-            rows.append(
-                f'<div class="fc-row"><span class="m">{ym(idx)}</span>'
-                f'<div style="flex:1;margin:0 10px"><div style="display:flex;justify-content:space-between">'
-                f'<span class="tag" style="background:{cc}1A;color:{cc}">{cat}</span>'
-                f'<span class="v">{fmt(r["Prediksi (mm)"], 0)} mm</span></div>'
-                f'<div class="bar"><div style="width:{min(r["Prediksi (mm)"] / mx * 100, 100):.0f}%;'
-                f'background:{cc}"></div></div>'
-                f'<div style="font-size:11px;color:{wc};margin-top:3px">{r["Sifat Hujan"]} '
-                f'({fmt(r["% Normal"], 0)}%) · {w}</div></div></div>')
-        st.markdown("".join(rows), unsafe_allow_html=True)
-        st.caption("Kategori & sifat hujan mengikuti klasifikasi BMKG (normal = rata-rata bulan yang sama).")
-        st.button("Lihat prakiraan lengkap", icon=":material/arrow_forward:", width="stretch",
-                  on_click=goto, args=("Prediksi (Forecast)",), key="dash_go_fc")
+    if right is not None:
+        with right:
+            warn_n = int((fc["Peringatan Dini"] != "Aman").sum())
+            if dc["show_warn"]:
+                with st.container(border=True):
+                    widget_header("Status Peringatan Dini", f"{warn_n} waspada / {horizon} bln",
+                                  "#DC2626" if warn_n else "#22C55E")
+                    mx = max(fc["Batas Atas 95%"].max(), 1)
+                    rows = []
+                    for idx, r in fc.head(3).iterrows():
+                        cat, _ = kategori(r["Prediksi (mm)"])
+                        w = r["Peringatan Dini"]
+                        is_w = w != "Aman"
+                        wc = "#DC2626" if "lebat" in w else "#D97706" if "kering" in w else "#64748B"
+                        bar_c = wc if is_w else C.ACTUAL_COLOR
+                        rows.append(
+                            f'<div class="fc-row"><span class="m">{ym(idx)}</span>'
+                            f'<div style="flex:1;margin:0 8px"><div style="display:flex;justify-content:space-between">'
+                            f'<span class="tag" style="background:{wc}1A;color:{wc}">{w if is_w else cat}</span>'
+                            f'<span class="v">{fmt(r["Prediksi (mm)"], 0)} mm</span></div>'
+                            f'<div class="bar"><div style="width:{min(r["Prediksi (mm)"] / mx * 100, 100):.0f}%;'
+                            f'background:{bar_c}"></div></div>'
+                            f'<div style="font-size:11px;color:var(--muted);margin-top:2px">{r["Sifat Hujan"]} '
+                            f'({fmt(r["% Normal"], 0)}%)</div></div></div>')
+                    st.markdown("".join(rows), unsafe_allow_html=True)
+                    st.button("Prakiraan Lengkap & Ekspor", icon=":material/arrow_forward:", width="stretch",
+                              on_click=goto, args=("Prediksi (Forecast)",), key="dash_go_fc")
 
-    # ---- Drill-down: klik tahun -> rincian bulanan
-    st.write("")
-    c = st.columns([1, 1.35])
-    with c[0], st.container(border=True):
-        all_annual = series.groupby(series.index.year).sum()
-        fig = go.Figure(go.Bar(
-            x=[str(y) for y in all_annual.index], y=all_annual.values,
-            marker_color=[C.ACTUAL_COLOR if yr0 <= y <= yr1 else T["faint"] for y in all_annual.index],
-            hovertemplate="%{x}: %{y:,.0f} mm<extra></extra>"))
-        fig.add_hline(y=all_annual.mean(), line_dash="dot", line_color=T["ink"], opacity=.5)
-        fig.update_layout(clickmode="event+select")
-        ev = show(style_fig(fig, "Total Tahunan · klik untuk rincian", 350, unified=False),
-                  on_select="rerun", selection_mode="points", key="dash_annual")
-    pts = (ev or {}).get("selection", {}).get("points", []) if ev else []
-    pick = int(pts[0]["x"]) if pts else years[-1]
-    with c[1], st.container(border=True):
-        yv = series[series.index.year == pick]
-        anom = yv.values - clim.reindex(yv.index.month).values
-        fig = make_subplots(specs=[[{"secondary_y": True}]])
-        fig.add_bar(x=[MONTHS[m - 1] for m in yv.index.month], y=yv.values, name=str(pick),
-                    marker_color=[kategori(v)[1] for v in yv.values], hovertemplate="%{y:.1f} mm")
-        fig.add_scatter(x=MONTHS, y=clim.values, name="Normal", mode="lines+markers",
-                        line=dict(color=T["ink"], width=1.6, dash="dot"), marker=dict(size=4),
-                        hovertemplate="%{y:.1f} mm")
-        fig.add_scatter(x=[MONTHS[m - 1] for m in yv.index.month], y=anom, name="Anomali",
-                        mode="markers", marker=dict(color=C.PRED_COLOR, size=7, symbol="diamond"),
-                        hovertemplate="%{y:+.1f} mm", secondary_y=True)
-        fig.update_yaxes(title_text="mm", secondary_y=False)
-        fig.update_yaxes(title_text="Anomali (mm)", secondary_y=True, showgrid=False)
-        style_fig(fig, f"Rincian Bulanan {pick} · warna = kategori BMKG", 320)
-        fig.update_layout(legend=dict(orientation="h", y=-0.2, yanchor="top", x=0, xanchor="left"),
-                          margin=dict(b=70), height=350)
-        show(fig)
+            if dc["show_diag"]:
+                with st.container(border=True):
+                    ok = adf_s["Stasioner"]
+                    widget_header("Diagnostik Model & ADF", mname, "#22C55E" if ok else "#D97706")
+                    span_txt = f"{ym(res['train'].index[0])}–{ym(res['train'].index[-1])} / {ym(res['test'].index[0])}–{ym(res['test'].index[-1])}"
+                    info_rows = [
+                        ("MAE / RMSE", f"{fmt(met['MAE'])} / {fmt(met['RMSE'])} mm"),
+                        ("sMAPE / R²", f"{fmt(met['sMAPE'])}% / {fmt(met['R2'], 4)}"),
+                        ("ADF (D=1)", f"p = {fmt(adf_s['p-value'], 4)} ({'Stasioner' if ok else 'Belum'})"),
+                        ("Train / Test", span_txt),
+                    ]
+                    if is_sarima(res):
+                        info_rows.append(("AIC / Ljung-Box", f"{fmt(res['aic'])} / p={fmt(res['ljungbox_p'], 3)}"))
+                    else:
+                        lp = res["params"]
+                        info_rows.append(("Arsitektur", f"{res['kind']} {lp['layers']}×{lp['hidden']} ({lp['n_models']}x)"))
+                    html_rows = "".join(f'<div class="row"><span>{k}</span><b>{v}</b></div>' for k, v in info_rows)
+                    st.markdown(html_rows, unsafe_allow_html=True)
+                    st.button("Bandingkan Semua Model", icon=":material/compare:", width="stretch",
+                              on_click=goto, args=("Perbandingan Model",), key="dash_go_cmp")
 
-    # ---- Panel ringkasan
-    st.write("")
-    c = st.columns(3)
-    with c[0]:
-        rows_panel("Hasil Evaluasi Model", [
-            ("MAE", f"{fmt(met['MAE'])} mm"), ("RMSE", f"{fmt(met['RMSE'])} mm"),
-            ("MAPE", f"{fmt(met['MAPE'])} %"), ("sMAPE", f"{fmt(met['sMAPE'])} %"),
-            ("R²", fmt(met["R2"], 4))], icon="target")
-    with c[1]:
-        ok = adf_s["Stasioner"]
-        rows_panel("Uji Stasioneritas (ADF)", [
-            ("ADF Statistic", fmt(adf_s["ADF Statistic"], 4)), ("p-value", fmt(adf_s["p-value"], 4)),
-            ("Critical Value 1%", fmt(adf_s["Critical Value 1%"], 4)),
-            ("Critical Value 5%", fmt(adf_s["Critical Value 5%"], 4)),
-            ("Critical Value 10%", fmt(adf_s["Critical Value 10%"], 4))],
-            badge=("Stasioner setelah differencing musiman (D = 1)" if ok else "Data belum stasioner"),
-            warn=not ok, icon="activity")
-    with c[2]:
-        span = [("Data Training", f"{ym(res['train'].index[0])} – {ym(res['train'].index[-1])}"),
-                ("Data Testing", f"{ym(res['test'].index[0])} – {ym(res['test'].index[-1])}")]
-        if is_sarima(res):
-            rows_panel("Informasi Model", [
-                ("Model", mname), ("AIC", fmt(res["aic"])), ("BIC", fmt(res["bic"])),
-                ("Ljung-Box p (lag 12)", fmt(res["ljungbox_p"], 4)), *span],
-                badge=("Residual acak (white noise)" if res["ljungbox_p"] > .05
-                       else "Residual masih berpola"), warn=res["ljungbox_p"] <= .05, icon="cpu")
-        else:
-            lp = res["params"]
-            rows_panel("Informasi Model", [
-                ("Model", mname), ("Arsitektur", f"LSTM {lp['layers']}×{lp['hidden']} → Dense(1)"),
-                ("Parameter / Ensemble", f"{res['n_params']:,} · {lp['n_models']} model"),
-                ("Epoch · LR", f"{lp['epochs']} · {lp['lr']}"), *span],
-                badge=f"MSE training (skala log-standar): {fmt(res['train_loss'], 4)}", icon="cpu")
-
-    st.write("")
-    st.markdown('<div class="panel-title">Aksi Cepat</div>', unsafe_allow_html=True)
-    acts = [("Upload", ":material/upload_file:", "Upload Data"),
-            ("Analisis", ":material/timeline:", "Analisis Time Series"),
-            ("Uji ADF", ":material/query_stats:", "Uji Stasioneritas (ADF)"),
-            ("ARIMA", ":material/auto_awesome:", "Identifikasi Model"),
-            ("Training", ":material/model_training:", "Pelatihan Model"),
-            ("Forecast", ":material/online_prediction:", "Prediksi (Forecast)"),
-            ("Ekspor", ":material/file_download:", "Simpan & Ekspor")]
-    cols = st.columns(len(acts))
-    for i, (col, (lbl, ic, target)) in enumerate(zip(cols, acts)):
-        with col.container(key=f"qa_wrap_{i}"):
-            st.button(lbl, icon=ic, on_click=goto, args=(target,), width="stretch", key=f"qa_{i}")
+    if dc["show_kpi"] and dc["kpi_pos"] == "Bawah":
+        _render_kpi()
 
 elif page == "Upload Data":
     page_header("Upload Data", "Masukkan dataset curah hujan untuk dianalisis dan dimodelkan.")
@@ -669,11 +751,11 @@ elif page == "Identifikasi Model":
         st.rerun()
 
 elif page == "Pelatihan Model":
-    page_header("Pelatihan Model", "Atur parameter SARIMA, SARIMAX, dan LSTM lalu latih model.",
+    page_header("Pelatihan Model", "Atur parameter SARIMA, SARIMAX, LSTM, dan GRU lalu latih model.",
                 chip=f"Model aktif · {mname}")
     years = sorted(set(series.index.year))
-    tab_s, tab_x, tab_l = st.tabs([":material/show_chart: SARIMA", ":material/hub: SARIMAX (eksogen)",
-                                   ":material/neurology: LSTM"])
+    tab_s, tab_x, tab_l, tab_g = st.tabs([":material/show_chart: SARIMA", ":material/hub: SARIMAX (eksogen)",
+                                          ":material/neurology: LSTM", ":material/memory: GRU"])
     with tab_s, st.form("train"):
         st.caption("Orde (p,d,q)(P,D,Q)s dipakai bersama oleh SARIMA dan SARIMAX.")
         c = st.columns(6)
@@ -712,26 +794,31 @@ elif page == "Pelatihan Model":
                     else:
                         ss.exog, ss.exog_test, ss.forecast = ex, mode, None
                         st.rerun()
-    with tab_l, st.form("train_l"):
-        lp = ss.lstm
-        c = st.columns(4)
-        w_ = c[0].number_input("Window (bulan)", 3, 36, lp["window"],
-                               help="Jumlah bulan sebelumnya yang dibaca LSTM untuk memprediksi 1 bulan.")
-        h_ = c[1].select_slider("Unit LSTM", [8, 16, 32, 64, 128], lp["hidden"])
-        l_ = c[2].number_input("Lapisan LSTM", 1, 3, lp["layers"])
-        dr_ = c[3].slider("Dropout", 0.0, 0.5, float(lp["dropout"]), 0.05)
-        c = st.columns(4)
-        ep_ = c[0].number_input("Epoch", 50, 2000, lp["epochs"], step=50)
-        lr_ = c[1].select_slider("Learning rate", [0.001, 0.003, 0.005, 0.01, 0.02, 0.05], lp["lr"])
-        n_ = c[2].number_input("Ensemble (jumlah model)", 1, 10, lp["n_models"])
-        sd_ = c[3].number_input("Seed", 0, 9999, lp["seed"])
-        st.caption("Input: curah hujan (log1p, distandardisasi) + sin/cos bulan. Prediksi periode uji dibuat "
-                   "rekursif tanpa melihat data uji. Interval 95% dari Monte Carlo Dropout + noise residual.")
-        if st.form_submit_button("Train LSTM", type="primary", icon=":material/play_arrow:"):
-            ss.lstm = dict(window=int(w_), hidden=int(h_), layers=int(l_), dropout=float(dr_),
-                           epochs=int(ep_), lr=float(lr_), n_models=int(n_), seed=int(sd_))
-            ss.forecast = None
-            st.rerun()
+    def _rnn_form(tab, kind: str, state_key: str):
+        with tab, st.form(f"train_{state_key}"):
+            rp = ss[state_key]
+            c = st.columns(4)
+            w_ = c[0].number_input("Window (bulan)", 3, 36, rp["window"], key=f"{state_key}_w",
+                                   help=f"Jumlah bulan sebelumnya yang dibaca {kind} untuk memprediksi 1 bulan.")
+            h_ = c[1].select_slider(f"Unit {kind}", [8, 16, 32, 64, 128], rp["hidden"], key=f"{state_key}_h")
+            l_ = c[2].number_input(f"Lapisan {kind}", 1, 3, rp["layers"], key=f"{state_key}_l")
+            dr_ = c[3].slider("Dropout", 0.0, 0.5, float(rp["dropout"]), 0.05, key=f"{state_key}_dr")
+            c = st.columns(4)
+            ep_ = c[0].number_input("Epoch", 50, 2000, rp["epochs"], step=50, key=f"{state_key}_ep")
+            lr_ = c[1].select_slider("Learning rate", [0.001, 0.003, 0.005, 0.01, 0.02, 0.05], rp["lr"],
+                                     key=f"{state_key}_lr")
+            n_ = c[2].number_input("Ensemble (jumlah model)", 1, 10, rp["n_models"], key=f"{state_key}_n")
+            sd_ = c[3].number_input("Seed", 0, 9999, rp["seed"], key=f"{state_key}_sd")
+            st.caption("Input: curah hujan (log1p, distandardisasi) + sin/cos bulan. Prediksi periode uji dibuat "
+                       "rekursif tanpa melihat data uji. Interval 95% dari Monte Carlo Dropout + noise residual.")
+            if st.form_submit_button(f"Train {kind}", type="primary", icon=":material/play_arrow:"):
+                ss[state_key] = dict(window=int(w_), hidden=int(h_), layers=int(l_), dropout=float(dr_),
+                                     epochs=int(ep_), lr=float(lr_), n_models=int(n_), seed=int(sd_))
+                ss.forecast = None
+                st.rerun()
+
+    _rnn_form(tab_l, "LSTM", "lstm")
+    _rnn_form(tab_g, "GRU", "gru")
 
     st.success(f"Model aktif: **{mname}** — training {len(res['train'])} bulan, testing {len(res['test'])} bulan. "
                "Ganti model aktif di sidebar.", icon=":material/check_circle:")
@@ -778,7 +865,7 @@ elif page == "Evaluasi Model":
     st.dataframe(tbl.round(2), width="stretch")
 
 elif page == "Perbandingan Model":
-    page_header("Perbandingan Model", "SARIMA vs SARIMAX vs LSTM pada periode uji yang sama "
+    page_header("Perbandingan Model", "SARIMA vs SARIMAX vs LSTM vs GRU pada periode uji yang sama "
                 f"({ym(test_s.index[0])} – {ym(test_s.index[-1])}, {len(test_s)} bulan).",
                 chip=f"Model aktif · {mname}")
     if "SARIMAX" not in AVAILABLE:
@@ -810,7 +897,7 @@ elif page == "Perbandingan Model":
         .highlight_max(subset=["R²"], props="font-weight:700;color:#16A34A"),
         width="stretch")
     st.caption("Hijau tebal = nilai terbaik per metrik. AIC hanya sebanding antar model statistik "
-               "(SARIMA/SARIMAX) dengan data yang sama; LSTM tidak memiliki AIC. "
+               "(SARIMA/SARIMAX) dengan data yang sama; LSTM dan GRU tidak memiliki AIC. "
                f"SARIMAX periode uji memakai eksogen **{ss.exog_test}** "
                "(ubah di Pelatihan Model › SARIMAX).")
 
@@ -862,8 +949,8 @@ elif page == "Perbandingan Model":
     with st.expander("Tabel prakiraan per model (mm)"):
         st.dataframe(tbl.round(1), width="stretch")
     st.caption("Catatan: periode uji hanya 24 bulan dan data training ±96 bulan, sehingga selisih kecil antar "
-               "model belum tentu bermakna. LSTM umumnya butuh data lebih panjang; hasilnya juga dipengaruhi "
-               "seed dan hyperparameter (atur di Pelatihan Model › LSTM).")
+               "model belum tentu bermakna. LSTM/GRU umumnya butuh data lebih panjang; hasilnya juga dipengaruhi "
+               "seed dan hyperparameter (atur di Pelatihan Model › LSTM / GRU).")
 
 elif page == "Prediksi (Forecast)":
     page_header("Prediksi (Forecast)", f"Prakiraan curah hujan dengan {mname} (dilatih ulang pada seluruh data).",
@@ -950,8 +1037,8 @@ elif page == "Simpan & Ekspor":
     evalt = pd.DataFrame({"Aktual (mm)": res["test"], "Prediksi (mm)": res["pred"]})
     mt = pd.DataFrame([{"Model": mname, **{k: round(v, 4) for k, v in met.items()},
                         "AIC": res.get("aic"), "BIC": res.get("bic")}]).set_index("Model")
-    inc_cmp = st.toggle("Sertakan perbandingan SARIMA · SARIMAX · LSTM di file Excel", value=False,
-                        help="Melatih semua model bila belum (LSTM ±20 detik).")
+    inc_cmp = st.toggle("Sertakan perbandingan SARIMA · SARIMAX · LSTM · GRU di file Excel", value=False,
+                        help="Melatih semua model bila belum (LSTM/GRU ±20 detik).")
     c = st.columns(3)
     c[0].download_button("Data Bulanan (CSV)", monthly.to_csv().encode(), "data_bulanan.csv",
                          width="stretch", icon=":material/download:")
@@ -994,6 +1081,7 @@ elif page == "Pengaturan":
         ("Periode musiman (s)", str(C.SEASONAL_PERIOD)), ("Testing mulai", ss.test_start),
         ("Model aktif", mname), ("Eksogen SARIMAX", ", ".join(exog_cols) or "–"),
         ("Eksogen periode uji", ss.exog_test), ("LSTM", L.LSTMParams(**ss.lstm).label()),
+        ("GRU", G.GRUParams(**ss.gru).label()),
         ("Dataset", ss.source),
         ("Tema tampilan", "Gelap" if is_dark() else "Terang"),
         ("Pembuat", C.AUTHOR_NAME), ("Lisensi", "MIT")], icon="layers")
@@ -1009,7 +1097,8 @@ elif page == "Pengaturan":
         for k in ("order", "sorder"):
             ss.pop(k, None)
         ss.test_start = C.TEST_START
-        ss.exog, ss.exog_test, ss.lstm = list(C.EXOG_DEFAULT), C.EXOG_TEST_MODE, dict(C.LSTM_DEFAULT)
+        ss.exog, ss.exog_test = list(C.EXOG_DEFAULT), C.EXOG_TEST_MODE
+        ss.lstm, ss.gru = dict(C.LSTM_DEFAULT), dict(C.GRU_DEFAULT)
         ss.forecast = None
         st.rerun()
 

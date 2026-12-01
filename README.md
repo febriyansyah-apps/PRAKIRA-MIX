@@ -1,4 +1,4 @@
-# PRAKIRA – Prediksi Curah Hujan SARIMA · SARIMAX · LSTM
+# PRAKIRA – Prediksi Curah Hujan SARIMA · SARIMAX · LSTM · GRU
 
 Dashboard Streamlit untuk analisis dan prediksi curah hujan bulanan Danau Batur
 (data ERA5 harian 2016–2025, diagregasi menjadi 120 data bulanan).
@@ -8,17 +8,18 @@ Dashboard · Upload Data (CSV/XLSX) · Praproses · Analisis Time Series · Uji 
 Identifikasi Model (ACF/PACF + Auto ARIMA) · Pelatihan · Evaluasi (MAE, RMSE, MAPE, sMAPE, R²) ·
 **Perbandingan Model** · Forecast + interval 95% · Visualisasi · Ekspor CSV/Excel · Riwayat Prediksi · Pengaturan
 
-### Tiga model
+### Empat model
 | Model | Keterangan |
 |---|---|
 | **SARIMA** | Orde dipilih otomatis (Auto ARIMA, AIC terkecil) atau diatur manual. |
 | **SARIMAX** | SARIMA + variabel eksogen cuaca (bawaan: CC & RH, korelasi tertinggi dengan RR). Prakiraan ke depan memakai klimatologi eksogen (rata-rata bulan yang sama). Periode uji bisa memakai eksogen *klimatologi* (realistis) atau *aktual* (batas atas akurasi). |
 | **LSTM** | PyTorch, input 12 bulan (log1p RR + sin/cos bulan), ensemble 5 seed, prediksi rekursif. Interval 95% dari Monte Carlo Dropout + noise residual. |
+| **GRU** | PyTorch, arsitektur Gated Recurrent Unit dengan praproses, ensemble, dan interval Monte Carlo yang sama dengan LSTM. |
 
-- Pilih **Model aktif** di sidebar (atau link `?model=LSTM`). Dashboard, Evaluasi, Prediksi, dan Ekspor mengikuti model aktif.
-- Halaman **Perbandingan Model**: tabel metrik (nilai terbaik disorot), grafik aktual vs prediksi ketiga model,
+- Pilih **Model aktif** di sidebar (atau link `?model=LSTM` / `?model=GRU`). Dashboard, Evaluasi, Prediksi, dan Ekspor mengikuti model aktif.
+- Halaman **Perbandingan Model**: tabel metrik (nilai terbaik disorot), grafik aktual vs prediksi keempat model,
   error per bulan, dan prakiraan ke depan per model. Hasil perbandingan bisa ikut diekspor ke Excel.
-- Hyperparameter SARIMAX & LSTM diatur di **Pelatihan Model**.
+- Hyperparameter SARIMAX, LSTM, dan GRU diatur di **Pelatihan Model**.
 
 - **Dashboard interaktif**: filter rentang tahun, lapisan grafik (rata-rata 12 bulan, fitted,
   prakiraan), horizon prakiraan, dan klik batang tahunan untuk melihat rincian bulanan.
@@ -52,7 +53,9 @@ app.py              # aplikasi utama (semua halaman)
 config.py           # nama instansi, pembuat, logo, warna, dataset, klasifikasi BMKG
 utils/data.py       # baca & praproses data
 utils/model.py      # ADF, Auto ARIMA, SARIMA/SARIMAX, evaluasi, forecast
-utils/lstm.py       # LSTM (PyTorch): training ensemble, evaluasi, forecast + interval
+utils/rnn.py        # Inti RNN (PyTorch): scaler, window, ensemble, forecast + interval
+utils/lstm.py       # LSTM (PyTorch): wrapper model LSTM
+utils/gru.py        # GRU (PyTorch): wrapper model GRU
 utils/ui.py         # CSS, ikon, tema terang/gelap & komponen tampilan
 assets/             # logo_org.svg (instansi), logo_app.svg (aplikasi)
 data/               # dataset bawaan

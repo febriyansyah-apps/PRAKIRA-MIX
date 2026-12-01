@@ -5,7 +5,7 @@ Ubah nilai di file ini untuk mengganti nama instansi, logo, warna, dan dataset.
 
 # ---------- Identitas ----------
 APP_NAME = "PRAKIRA"
-APP_TAGLINE = "Prediksi Curah Hujan SARIMA · SARIMAX · LSTM"
+APP_TAGLINE = "Prediksi Curah Hujan SARIMA · SARIMAX · LSTM · GRU"
 
 # Instansi / perusahaan (tampil di atas sidebar). Ganti sesuai kebutuhan.
 ORG_NAME = "NAMA INSTANSI"
@@ -19,11 +19,11 @@ LICENSE_URL = "https://opensource.org/license/mit"
 ORG_LOGO_PATH = "assets/logo_org.svg"   # logo instansi (PNG/SVG)
 APP_LOGO_PATH = "assets/logo_app.svg"   # logo aplikasi PRAKIRA (PNG/SVG)
 
-# ---------- Warna ----------
-PRIMARY = "#1A56DB"        # biru tombol / menu aktif
-SIDEBAR_BG = "#0F2440"     # biru gelap sidebar
-ACTUAL_COLOR = "#2563EB"   # garis data aktual
-PRED_COLOR = "#F97316"     # garis prediksi
+# ---------- Warna (Cloudflare Technical / Analytics) ----------
+PRIMARY = "#F38020"        # oranye Cloudflare (tombol / menu aktif)
+SIDEBAR_BG = "#16191F"     # slate gelap sidebar
+ACTUAL_COLOR = "#0051C3"   # biru Cloudflare (garis data aktual)
+PRED_COLOR = "#F38020"     # oranye Cloudflare (garis prediksi)
 
 # ---------- Dataset bawaan ----------
 DEFAULT_DATA_PATH = "data/ERA5_DANAU_BATUR_2016-2025.csv"
@@ -37,8 +37,8 @@ TEST_START = "2024-01-01"  # data uji mulai bulan ini
 MAX_UPLOAD_MB = 50
 
 # Model yang tersedia & warna garis prediksinya di halaman Perbandingan Model
-MODELS = ["SARIMA", "SARIMAX", "LSTM"]
-MODEL_COLORS = {"SARIMA": "#F97316", "SARIMAX": "#10B981", "LSTM": "#A855F7"}
+MODELS = ["SARIMA", "SARIMAX", "LSTM", "GRU"]
+MODEL_COLORS = {"SARIMA": "#F97316", "SARIMAX": "#10B981", "LSTM": "#A855F7", "GRU": "#EC4899"}
 DEFAULT_MODEL = "SARIMA"
 
 # SARIMAX: variabel eksogen bawaan (korelasi tertinggi dengan RR: CC 0,91 · RH 0,83).
@@ -47,9 +47,11 @@ EXOG_DEFAULT = ["CC", "RH"]
 # Eksogen periode uji: "klimatologi" (realistis, setara kondisi forecast) atau "aktual" (observasi).
 EXOG_TEST_MODE = "klimatologi"
 
-# LSTM (PyTorch) - hyperparameter bawaan
+# LSTM & GRU (PyTorch) - hyperparameter bawaan
 LSTM_DEFAULT = dict(window=12, hidden=32, layers=1, dropout=0.2, epochs=300, lr=0.01,
                     n_models=5, seed=42)
+GRU_DEFAULT = dict(window=12, hidden=32, layers=1, dropout=0.2, epochs=300, lr=0.01,
+                   n_models=5, seed=42)
 
 # ---------- Klasifikasi BMKG (curah hujan bulanan) ----------
 # Kategori (mm/bulan): Rendah < 100, Menengah 100-300, Tinggi 300-500, Sangat Tinggi > 500
